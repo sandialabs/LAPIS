@@ -6,13 +6,18 @@ import subprocess
 import tempfile
 #import torch
 from shutil import which
-from lapis.translate_old_to_new_mlir import translate_old_to_new_mlir
 
 class KokkosBackend:
     """Main entry-point for the Kokkos backend for linalg-on-tensors dense/sparse code."""
 
-    def __init__(self, decompose_tensors = False, parallel_strategy="any-storage-any-loop", dump_mlir = False, index_instance=0, num_instances=0, ws = os.getcwd(), package_name="lapis_package", release_type="Debug"):
+    # simd_backend selects the SIMD library used to implement MLIR vector types (e.g. vector<4xf64>):
+    #   "kokkos": Kokkos SIMD (Kokkos::Experimental::basic_simd). This is the default.
+    #   "ekat":   EKAT packs (ekat::Pack). $EKAT_ROOT must point to an EKAT installation or source tree.
+    def __init__(self, decompose_tensors = False, parallel_strategy="any-storage-any-loop", dump_mlir = False, index_instance=0, num_instances=0, ws = os.getcwd(), package_name="lapis_package", release_type="Debug", simd_backend="kokkos"):
         super().__init__()
+        if simd_backend not in ["kokkos", "ekat"]:
+            raise Exception("simd_backend must be either 'kokkos' or 'ekat'")
+        self.simd_backend = simd_backend
         self.dump_mlir = dump_mlir
         self.ws = ws
         self.index_instance = index_instance
@@ -52,6 +57,8 @@ class KokkosBackend:
         cmake.write("/cmake/Kokkos)\n")
         cmake.write("add_library(" + self.package_name + "_module SHARED " + self.package_name + "_module.cpp)\n")
         cmake.write("target_link_libraries(" + self.package_name + "_module Kokkos::kokkos)\n")
+        if self.simd_backend == "ekat":
+            cmake.write("target_include_directories(" + self.package_name + "_module PRIVATE " + " ".join(self.ekat_include_dirs()) + ")\n")
         if linkSparseSupportLib:
             if 'SUPPORT_LIB' in os.environ:
                 support_lib = os.environ['SUPPORT_LIB']
@@ -69,6 +76,25 @@ class KokkosBackend:
         sys.path.insert(0, moduleRoot)
         lapis = __import__(self.package_name)
         return lapis
+
+    # Get the include directories needed to use EKAT packs, from $EKAT_ROOT.
+    # This can be either an EKAT installation or source tree (EKAT packs are header-only).
+    def ekat_include_dirs(self):
+        if 'EKAT_ROOT' not in os.environ:
+            raise Exception("Using the EKAT SIMD backend requires $EKAT_ROOT to point to an EKAT installation or source tree")
+        ekatRoot = os.environ['EKAT_ROOT']
+        if os.path.isfile(ekatRoot + "/include/ekat_pack.hpp"):
+            return [ekatRoot + "/include"]
+        if os.path.isfile(ekatRoot + "/src/pack/ekat_pack.hpp"):
+            return [ekatRoot + "/src/" + d for d in ["core", "kokkos", "pack"]]
+        raise Exception("Did not find ekat_pack.hpp in $EKAT_ROOT/include or $EKAT_ROOT/src/pack")
+
+    # Arguments for lapis-translate
+    def translate_args(self, cppOut, pyOut):
+        args = ["-o", cppOut, "--py=" + pyOut, "--simd-backend=" + self.simd_backend]
+        if self.num_instances == 0 or (self.index_instance == self.num_instances - 1):
+            args.append("--finalize")
+        return args
 
     def run_cli(self, app, flags, stdin):
         appAbsolute = which(app)
@@ -108,9 +134,7 @@ class KokkosBackend:
             print(moduleLowered)
 
         # Then emit C++
-        args = ["-o", cppOut, "--py=" + pyOut]
-        if self.num_instances == 0 or (self.index_instance == self.num_instances - 1):
-            args.append("--finalize")
+        args = self.translate_args(cppOut, pyOut)
         try:
             self.run_cli("lapis-translate", args, moduleLowered)
         except:
@@ -118,6 +142,22 @@ class KokkosBackend:
 
         # And compile + load the module
         return self.compile_kokkos_to_native(moduleRoot, True)
+
+    # Flags that make cgeist target the same CPU features as the Kokkos installation.
+    # Kokkos SIMD headers require these (e.g. __AVX2__ when KOKKOS_ARCH_AVX2 is defined),
+    # and they determine the width of Kokkos SIMD types (e.g. Kokkos::Experimental::simd<double>
+    # has 4 lanes with AVX2, but 1 lane with no SIMD architecture enabled).
+    def kokkos_arch_flags(self):
+        configHeader = os.environ['KOKKOS_ROOT'] + '/include/KokkosCore_config.h'
+        if not os.path.isfile(configHeader):
+            return []
+        with open(configHeader) as f:
+            defines = set(line.split()[1] for line in f if line.startswith('#define '))
+        if 'KOKKOS_ARCH_AVX512XEON' in defines:
+            return ['--march=skylake-avx512']
+        if 'KOKKOS_ARCH_AVX2' in defines:
+            return ['--march=haswell']
+        return []
 
     # Note: cgeist supports ingesting either a single function or all functions ("*")
     # For now, this interface supports just a single function.
@@ -129,12 +169,11 @@ class KokkosBackend:
         if 'CGEIST' in os.environ:
             cgeist = os.environ['CGEIST']
         else:
-            cgeist = shutil.which('cgeist')
+            cgeist = which('cgeist')
         if cgeist is None:
             raise Exception("load_cpp: Could not find cgeist utility. Either add it to PATH or set $CGEIST to point to it directly.")
         # Run cgeist on the given input file and capture only its output to stdout (containing the MLIR module)
-        module = self.run_cli(cgeist, sysflags + ['-I', os.environ['KOKKOS_ROOT'] + '/include', filename, '--function=' + function, '--eliminate-polygeist-pointer', '--skip-licm', '-S'], "")
-        module = translate_old_to_new_mlir(module)
+        module = self.run_cli(cgeist, sysflags + self.kokkos_arch_flags() + ['-I', os.environ['KOKKOS_ROOT'] + '/include', filename, '--function=' + function, '--eliminate-polygeist-pointer', '--skip-licm', '-S'], "")
         return module
 
     def validate_activities(self, activities):
@@ -199,9 +238,7 @@ class KokkosBackend:
             print(moduleText)
 
         # Then emit C++
-        args = ["-o", cppOut, "--py=" + pyOut]
-        if self.num_instances == 0 or (self.index_instance == self.num_instances - 1):
-            args.append("--finalize")
+        args = self.translate_args(cppOut, pyOut)
         try:
             self.run_cli("lapis-translate", args, moduleText)
         except:
@@ -266,9 +303,7 @@ class KokkosBackend:
             print(moduleText)
 
         # Then emit C++
-        args = ["-o", cppOut, "--py=" + pyOut]
-        if self.num_instances == 0 or (self.index_instance == self.num_instances - 1):
-            args.append("--finalize")
+        args = self.translate_args(cppOut, pyOut)
         try:
             self.run_cli("lapis-translate", args, moduleText)
         except:
