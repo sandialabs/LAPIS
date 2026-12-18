@@ -69,6 +69,10 @@ int main(int argc, char **argv) {
       "team-level", llvm::cl::desc("Whether this module should be emitted as team-level code"), llvm::cl::value_desc("team-level"),
       llvm::cl::init(false));
 
+  static llvm::cl::opt<std::string> simdBackendName(
+      "simd-backend", llvm::cl::desc("SIMD library used to implement MLIR vector types: kokkos (Kokkos SIMD, the default) or ekat (EKAT Pack)"),
+      llvm::cl::value_desc("kokkos|ekat"), llvm::cl::init("kokkos"));
+
   // For backward compatiblity, allow the --mlir-to-kokkos flag to be passed (but the value is ignored;
   // lapis-translate always does this translation)
   static llvm::cl::opt<bool> unused(
@@ -80,6 +84,11 @@ int main(int argc, char **argv) {
   llvm::cl::ParseCommandLineOptions(argc, argv, "lapis-translate");
 
   // Validate parameters
+  std::optional<kokkos::SimdBackend> simdBackend = kokkos::parseSimdBackend(simdBackendName);
+  if(!simdBackend) {
+    llvm::errs() << "Unknown SIMD backend '" << simdBackendName << "': must be kokkos or ekat\n";
+    return 1;
+  }
   if(emitTeamLevel) {
     // In team-level mode, python wrappers cannot be generated and the C++ header path is required.
     if(pythonFilename.size()) {
@@ -156,16 +165,16 @@ int main(int argc, char **argv) {
   if(cxxHeaderOutput)
     cxxHeaderStream = &cxxHeaderOutput->os();
   if(emitTeamLevel) {
-    if(failed(kokkos::translateToKokkosCppTeamLevel(*op, &cxxOutput->os(), cxxHeaderStream, cxxHeaderFilename)))
+    if(failed(kokkos::translateToKokkosCppTeamLevel(*op, &cxxOutput->os(), cxxHeaderStream, cxxHeaderFilename, *simdBackend)))
       return 1;
   }
   else {
     if(pythonOutput) {
-      if(failed(kokkos::translateToKokkosCpp(*op, &cxxOutput->os(), cxxHeaderStream, cxxHeaderFilename, &pythonOutput->os(), isLastKernel)))
+      if(failed(kokkos::translateToKokkosCpp(*op, &cxxOutput->os(), cxxHeaderStream, cxxHeaderFilename, &pythonOutput->os(), isLastKernel, *simdBackend)))
         return 1;
     }
     else {
-      if(failed(kokkos::translateToKokkosCpp(*op, &cxxOutput->os(), cxxHeaderStream, cxxHeaderFilename)))
+      if(failed(kokkos::translateToKokkosCpp(*op, &cxxOutput->os(), cxxHeaderStream, cxxHeaderFilename, *simdBackend)))
         return 1;
     }
   }

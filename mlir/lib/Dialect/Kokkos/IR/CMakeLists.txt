@@ -14,4 +14,6 @@ add_mlir_dialect_library(MLIRKokkosDialect
    MLIRIR
    MLIRInferTypeOpInterface
    MLIRSupport
+   MLIRVectorDialect
+   MLIRLLVMDialect
    )
