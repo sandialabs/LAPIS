@@ -178,3 +178,7 @@ examples/maxpool_nchw_teamlevel/maxpool_lowered.mlir
 # Resnet18 model weights and class labels
 examples/data/resnet18-f37072fd.pth
 examples/data/imagenet-classes.txt
+
+# Temporary dirs produced by struct_ad_fwd/struct_ad_rev
+examples/Autodiff/struct_ad_fwd/
+examples/Autodiff/struct_ad_rev/

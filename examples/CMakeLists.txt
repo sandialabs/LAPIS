@@ -41,6 +41,7 @@ IF(MLIR_ENABLE_BINDINGS_PYTHON)
       AddPythonTest(Autodiff/forward_scalar_ad)
       AddPythonTest(Autodiff/reverse_scalar_ad)
       AddPythonTest(Autodiff/forward_reduce)
+      AddPythonTest(Autodiff/struct_ad)
       # SIMD tests start from Kokkos C++, so they also require $CGEIST.
       AddPythonTest(Autodiff/simd_forward_ad)
       AddPythonTest(Autodiff/simd_reverse_ad)

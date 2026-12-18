@@ -3015,6 +3015,7 @@ static LogicalResult printFunctionDeviceLevel(KokkosCppEmitter &emitter, func::F
             py_os << ", ";
           py_os << flat << "[" << index++ << "]";
         }
+        py_os << ")";
       }
       else {
         //must be a scalar of the correct type
@@ -3098,7 +3099,8 @@ static LogicalResult printFunctionDeviceLevel(KokkosCppEmitter &emitter, func::F
       std::string numpyDType = getNumpyType(elem);
       if(!numpyDType.size())
         return func.emitError("Could not determine corresponding numpy type for result scalar type");
-      py_os << "ret" << i << " = ParameterWrapper.empty(" << numpyDType << ")\n";
+      // The native function writes the struct into a flat array of its elements
+      py_os << "ret" << i << " = numpy.zeros(" << size << ", dtype=" << numpyDType << ")\n";
     }
     else if(auto vType = dyn_cast<VectorType>(retType)) {
       // Vector result: 1-D numpy array with one element per lane
@@ -3132,7 +3134,7 @@ static LogicalResult printFunctionDeviceLevel(KokkosCppEmitter &emitter, func::F
     }
     else if(isa<LLVM::LLVMStructType>(retType))
     {
-      py_os << "ret" << i << ".asnumpy().ctypes.data_as(ctypes.c_void_p)";
+      py_os << "ret" << i << ".ctypes.data_as(ctypes.c_void_p)";
     }
     else
     {
@@ -4281,68 +4283,96 @@ static LogicalResult printOperation(KokkosCppEmitter &emitter, math::RsqrtOp op)
   return success();
 }
 
+// LLVM aggregates (structs and arrays) are emitted as C++ structs (Struct<N>)
+// and std::arrays respectively.
+static bool isLLVMAggregate(Type t) {
+  return isa<LLVM::LLVMStructType, LLVM::LLVMArrayType>(t);
+}
+
+// Emit the member access path (".m<i>" for a struct member, "[i]" for an
+// array element) selecting `position` within an aggregate of type `container`.
+static LogicalResult emitAggregatePosition(KokkosCppEmitter &emitter,
+                                           Operation *op, Type container,
+                                           ArrayRef<int64_t> position) {
+  for (int64_t pos : position) {
+    if (auto structType = dyn_cast<LLVM::LLVMStructType>(container)) {
+      emitter << ".m" << pos;
+      container = structType.getBody()[pos];
+    }
+    else if (auto arrayType = dyn_cast<LLVM::LLVMArrayType>(container)) {
+      emitter << "[" << pos << "]";
+      container = arrayType.getElementType();
+    }
+    else {
+      return op->emitError("position indexes into a type that is neither LLVMStructType nor LLVMArrayType");
+    }
+  }
+  return success();
+}
+
 static LogicalResult printOperation(KokkosCppEmitter &emitter,
                                     LLVM::ZeroOp op) {
-  if(failed(emitter.emitType(op.getLoc(), op.getResult().getType())))
+  Type type = op.getResult().getType();
+  if(failed(emitter.emitAssignPrefix(*op)))
     return failure();
-  emitter << ' ' << emitter.getOrCreateName(op.getResult()) << " = 0";
+  if(isLLVMAggregate(type)) {
+    // Value-initialization zeroes all members
+    if(failed(emitter.emitType(op.getLoc(), type)))
+      return failure();
+    emitter << "{}";
+  }
+  else
+    emitter << "0";
   return success();
 }
 
 static LogicalResult printOperation(KokkosCppEmitter &emitter,
                                     LLVM::ExtractValueOp op) {
-  if(failed(emitter.emitType(op.getLoc(), op.getResult().getType())))
+  if(failed(emitter.emitAssignPrefix(*op)))
     return failure();
-  emitter << ' ' << emitter.getOrCreateName(op.getResult()) << " = ";
   if(failed(emitter.emitValue(op.getContainer())))
     return failure();
-  Type container = op.getContainer().getType();
-  for(size_t i = 0; i < op.getPosition().size(); i++) {
-    if (auto structType = dyn_cast<LLVM::LLVMStructType>(container)) {
-      emitter << ".m" << op.getPosition()[i];
-      container = structType.getBody()[op.getPosition()[i]];
-    }
-    else if(auto arrayType = dyn_cast<LLVM::LLVMArrayType>(container)) {
-      emitter << "[" << op.getPosition()[i] << "]";
-      container = arrayType.getElementType();
-    }
-    else {
-      return op.emitError("trying to extract value from container that is neither LLVMStructType nor LLVMArrayType");
-    }
-  }
-  return success();
+  return emitAggregatePosition(emitter, op, op.getContainer().getType(), op.getPosition());
 }
 
 static LogicalResult printOperation(KokkosCppEmitter &emitter,
                                     LLVM::InsertValueOp op) {
-  emitter << emitter.getOrCreateName(op.getContainer()) << " = ";
-  Type container = op.getContainer().getType();
-  for(size_t i = 0; i < op.getPosition().size(); i++) {
-    if (auto structType = dyn_cast<LLVM::LLVMStructType>(container)) {
-      emitter << ".m" << op.getPosition()[i];
-      container = structType.getBody()[op.getPosition()[i]];
-    }
-    else if(auto arrayType = dyn_cast<LLVM::LLVMArrayType>(container)) {
-      emitter << "[" << op.getPosition()[i] << "]";
-      container = arrayType.getElementType();
-    }
-    else {
-      return op.emitError("trying to extract value from container that is neither LLVMStructType nor LLVMArrayType");
-    }
-  }
-  emitter << " = ";
-  if(failed(emitter.emitValue(op.getValue())))
+  // The result is a new value: copy the container, then overwrite the member.
+  // The container may still be used after this op, so it must not be modified.
+  if(failed(emitter.emitAssignPrefix(*op)))
     return failure();
+  if(failed(emitter.emitValue(op.getContainer())))
+    return failure();
+  emitter << ";\n" << emitter.getOrCreateName(op.getResult());
+  if(failed(emitAggregatePosition(emitter, op, op.getContainer().getType(), op.getPosition())))
+    return failure();
+  emitter << " = ";
+  return emitter.emitValue(op.getValue());
+}
+
+template <typename T>
+static LogicalResult printUndefOrPoison(KokkosCppEmitter &emitter, T op) {
+  // Declare (but do not initialize) a value of the given type.
+  Type type = op.getResult().getType();
+  if(failed(emitter.emitType(op.getLoc(), type)))
+    return failure();
+  emitter << ' ' << emitter.getOrCreateName(op.getResult());
+  // Aggregates are typically filled member-by-member with insertvalue, which
+  // copies the container. Value-initialize them so that this copy does not
+  // read uninitialized memory.
+  if(isLLVMAggregate(type))
+    emitter << "{}";
   return success();
 }
 
 static LogicalResult printOperation(KokkosCppEmitter &emitter,
                                     LLVM::UndefOp op) {
-  // Declare (but do not initialize) a value of the given type.
-  if(failed(emitter.emitType(op.getLoc(), op.getResult().getType())))
-    return failure();
-  emitter << ' ' << emitter.getOrCreateName(op.getResult());
-  return success();
+  return printUndefOrPoison(emitter, op);
+}
+
+static LogicalResult printOperation(KokkosCppEmitter &emitter,
+                                    LLVM::PoisonOp op) {
+  return printUndefOrPoison(emitter, op);
 }
 
 static LogicalResult printOperation(KokkosCppEmitter &emitter,
@@ -6011,7 +6041,7 @@ LogicalResult KokkosCppEmitter::emitOperation(Operation &op, bool trailingSemico
           .Case<emitc::CallOp, emitc::CallOpaqueOp>(
               [&](auto op) { return printOperation(*this, op); })
           // LLVM ops.
-          .Case<LLVM::ZeroOp, LLVM::ExtractValueOp, LLVM::InsertValueOp, LLVM::UndefOp,
+          .Case<LLVM::ZeroOp, LLVM::ExtractValueOp, LLVM::InsertValueOp, LLVM::UndefOp, LLVM::PoisonOp,
                 LLVM::IntToPtrOp, LLVM::PtrToIntOp, LLVM::GEPOp, LLVM::AtomicRMWOp>(
               [&](auto op) { return printOperation(*this, op); })
           // Vector ops.

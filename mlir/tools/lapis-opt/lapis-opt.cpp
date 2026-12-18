@@ -11,6 +11,7 @@
 
 #include "lapis/LAPIS_config.h"
 #include "lapis/Dialect/Kokkos/IR/KokkosDialect.h"
+#include "lapis/Dialect/Kokkos/IR/LLVMMemRefElementTypes.h"
 #include "lapis/Dialect/Kokkos/Pipelines/Passes.h"
 #include "lapis/Dialect/Kokkos/Transforms/Passes.h"
 #include "lapis/Transform/AlgebraicKernelFusion.h"
@@ -101,6 +102,8 @@ int main(int argc, char **argv) {
 
   LLVM::registerInlinerInterface(registry);
   func::registerAllExtensions(registry);
+  // cgeist output may contain memrefs of LLVM structs
+  kokkos::registerLLVMMemRefElementTypes(registry);
 
   // Register LAPIS pipelines and passes
 #ifdef LAPIS_ENABLE_PART_TENSOR
