@@ -10,6 +10,7 @@
 #include <utility>
 
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/Dialect.h"
 #include "mlir/IR/DialectImplementation.h"
 #include "mlir/Parser/Parser.h"
@@ -616,7 +617,20 @@ static MemorySpace getMemSpaceImpl(Value v, bool teamLevel) {
         deviceRepresented = true;
       }
     }
-    else if(isa<memref::LoadOp, memref::StoreOp, memref::AtomicRMWOp>(usingOp)) {
+    else if(auto extractPtr = dyn_cast<memref::ExtractAlignedPointerAsIndexOp>(usingOp)) {
+      // v's elements are accessed through a raw pointer. The extraction may be
+      // outside the kernel(s) where the pointer is used, so check where the
+      // actual accesses happen.
+      for(Operation* access : getAlignedPointerAccesses(extractPtr)) {
+        if(getOpExecutionSpace(access) == ExecutionSpace::Host)
+          hostRepresented = true;
+        else
+          deviceRepresented = true;
+      }
+    }
+    else if(isa<memref::LoadOp, memref::StoreOp, memref::AtomicRMWOp,
+                vector::LoadOp, vector::StoreOp, vector::MaskedLoadOp, vector::MaskedStoreOp,
+                vector::GatherOp, vector::ScatterOp>(usingOp)) {
       // Direct element access outside of any parallel loop must be on host.
       hostRepresented = true;
     }
@@ -764,10 +778,11 @@ DenseSet<Value> getMemrefsRead(Operation *op, kokkos::ExecutionSpace space) {
   op->walk([&](Operation *subOp) {
     if (getOpExecutionSpace(subOp) != space)
       return;
-    if (auto load = dyn_cast<memref::LoadOp>(subOp))
-      memrefs.insert(load.getMemref());
-    else if (auto atomicUpdate = dyn_cast<memref::AtomicRMWOp>(subOp))
-      memrefs.insert(atomicUpdate.getMemref());
+    bool isRead = false, isWritten = false;
+    if (Value accessed = getMemrefAccessed(subOp, isRead, isWritten)) {
+      if (isRead)
+        memrefs.insert(accessed);
+    }
     else if (auto call = dyn_cast<func::CallOp>(subOp)) {
       // Assume that all memref-typed arguments can be read by the callee.
       for (Value arg : call.getArgOperands()) {
@@ -786,10 +801,11 @@ DenseSet<Value> getMemrefsWritten(Operation *op, kokkos::ExecutionSpace space) {
   op->walk([&](Operation *subOp) {
     if (getOpExecutionSpace(subOp) != space)
       return;
-    if (auto store = dyn_cast<memref::StoreOp>(subOp))
-      memrefs.insert(store.getMemref());
-    else if (auto atomicUpdate = dyn_cast<memref::AtomicRMWOp>(subOp))
-      memrefs.insert(atomicUpdate.getMemref());
+    bool isRead = false, isWritten = false;
+    if (Value accessed = getMemrefAccessed(subOp, isRead, isWritten)) {
+      if (isWritten)
+        memrefs.insert(accessed);
+    }
     else if (auto call = dyn_cast<func::CallOp>(subOp)) {
       // Assume that all memref-typed arguments can be written to by the callee,
       // since memrefs of const data cannot be represented in MLIR.
@@ -803,6 +819,97 @@ DenseSet<Value> getMemrefsWritten(Operation *op, kokkos::ExecutionSpace space) {
     }
   });
   return memrefs;
+}
+
+Value getMemrefForAddress(Value addr) {
+  Operation* op = addr.getDefiningOp();
+  if (!op)
+    return nullptr;
+  if (auto extract = dyn_cast<memref::ExtractAlignedPointerAsIndexOp>(op))
+    return extract.getSource();
+  if (isa<arith::IndexCastOp, arith::IndexCastUIOp, LLVM::IntToPtrOp>(op))
+    return getMemrefForAddress(op->getOperand(0));
+  if (auto gep = dyn_cast<LLVM::GEPOp>(op))
+    return getMemrefForAddress(gep.getBase());
+  return nullptr;
+}
+
+SmallVector<Operation*> getAlignedPointerAccesses(memref::ExtractAlignedPointerAsIndexOp op) {
+  SmallVector<Operation*> accesses;
+  SmallVector<Value> worklist = {op.getResult()};
+  while (!worklist.empty()) {
+    Value v = worklist.pop_back_val();
+    for (Operation* user : v.getUsers()) {
+      if (isa<arith::IndexCastOp, arith::IndexCastUIOp, LLVM::IntToPtrOp>(user))
+        worklist.push_back(user->getResult(0));
+      else if (auto gep = dyn_cast<LLVM::GEPOp>(user)) {
+        if (gep.getBase() == v)
+          worklist.push_back(gep.getResult());
+      }
+      else if (auto load = dyn_cast<LLVM::LoadOp>(user)) {
+        if (load.getAddr() == v)
+          accesses.push_back(user);
+      }
+      else if (auto store = dyn_cast<LLVM::StoreOp>(user)) {
+        if (store.getAddr() == v)
+          accesses.push_back(user);
+      }
+      else if (auto rmw = dyn_cast<LLVM::AtomicRMWOp>(user)) {
+        if (rmw.getPtr() == v)
+          accesses.push_back(user);
+      }
+    }
+  }
+  return accesses;
+}
+
+Value getMemrefAccessed(Operation *op, bool &isRead, bool &isWritten) {
+  isRead = false;
+  isWritten = false;
+  return llvm::TypeSwitch<Operation*, Value>(op)
+    .Case<memref::LoadOp>([&](auto load) {
+        isRead = true;
+        return load.getMemref();
+    })
+    .Case<vector::LoadOp, vector::MaskedLoadOp>([&](auto load) {
+        isRead = true;
+        return load.getBase();
+    })
+    .Case<vector::GatherOp>([&](auto gather) -> Value {
+        if (!isa<MemRefType>(gather.getBase().getType()))
+          return nullptr;
+        isRead = true;
+        return gather.getBase();
+    })
+    .Case<memref::StoreOp>([&](auto store) {
+        isWritten = true;
+        return store.getMemref();
+    })
+    .Case<vector::StoreOp, vector::MaskedStoreOp, vector::ScatterOp>([&](auto store) {
+        isWritten = true;
+        return store.getBase();
+    })
+    .Case<memref::AtomicRMWOp>([&](auto rmw) {
+        isRead = true;
+        isWritten = true;
+        return rmw.getMemref();
+    })
+    .Case<LLVM::LoadOp>([&](auto load) {
+        Value mr = getMemrefForAddress(load.getAddr());
+        isRead = (bool) mr;
+        return mr;
+    })
+    .Case<LLVM::StoreOp>([&](auto store) {
+        Value mr = getMemrefForAddress(store.getAddr());
+        isWritten = (bool) mr;
+        return mr;
+    })
+    .Case<LLVM::AtomicRMWOp>([&](auto rmw) {
+        Value mr = getMemrefForAddress(rmw.getPtr());
+        isRead = isWritten = (bool) mr;
+        return mr;
+    })
+    .Default([](Operation*) { return Value(); });
 }
 
 // Is v a compile-time constant integer with value 0?

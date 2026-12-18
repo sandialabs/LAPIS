@@ -20,6 +20,7 @@
 #include "lapis/Dialect/PartTensor/Transforms/Passes.h"
 #endif
 #include "mlir/InitAllDialects.h"
+#include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Arith/IR/ValueBoundsOpInterfaceImpl.h"
 #include "mlir/Dialect/Arith/Transforms/BufferizableOpInterfaceImpl.h"
@@ -67,6 +68,8 @@ int main(int argc, char **argv) {
 #ifdef LAPIS_ENABLE_PART_TENSOR
       mlir::part_tensor::PartTensorDialect, 
 #endif
+      // affine: cgeist (Polygeist) output uses affine.load/store; the pipelines lower it.
+      mlir::affine::AffineDialect,
       mlir::LLVM::LLVMDialect, mlir::vector::VectorDialect,
       mlir::bufferization::BufferizationDialect, mlir::linalg::LinalgDialect,
       mlir::sparse_tensor::SparseTensorDialect, mlir::tensor::TensorDialect,

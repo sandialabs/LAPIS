@@ -87,6 +87,24 @@ DenseSet<Value> getMemrefsRead(Operation *op, kokkos::ExecutionSpace space);
 // Get a list of the memrefs that may be written to by op.
 DenseSet<Value> getMemrefsWritten(Operation *op, kokkos::ExecutionSpace space);
 
+// If op directly reads and/or writes the elements of a memref (e.g. memref.load,
+// vector.store, vector.gather), return that memref. Otherwise return null.
+// isRead and isWritten are set to describe the access.
+// This includes LLVM dialect memory ops (llvm.load, llvm.store, llvm.atomicrmw) whose
+// address was derived from a memref.extract_aligned_pointer_as_index, as generated
+// by Enzyme for atomic updates of vectors.
+Value getMemrefAccessed(Operation *op, bool &isRead, bool &isWritten);
+
+// Given a pointer or integer address, if it is derived from a memref's aligned pointer
+// (through memref.extract_aligned_pointer_as_index, index casts, llvm.inttoptr and
+// llvm.getelementptr) then return that memref. Otherwise return null.
+Value getMemrefForAddress(Value addr);
+
+// Get the ops that access memory through the pointer produced by op
+// (llvm.load, llvm.store and llvm.atomicrmw), following index casts,
+// llvm.inttoptr and llvm.getelementptr.
+SmallVector<Operation*> getAlignedPointerAccesses(memref::ExtractAlignedPointerAsIndexOp op);
+
 bool valueIsIntegerConstantZero(Value v);
 bool valueIsIntegerConstantOne(Value v);
 

@@ -222,6 +222,25 @@ ctest
 cd $WORKSPACE/lapisBuild/tools/lapis
 ctest
 ```
+## SIMD support via MLIR vector dialect
+The Kokkos emitter supports 1-D MLIR vector types (e.g. ``vector<4xf64>``, and masks such as
+``vector<4xi1>``) and the arith, math and vector dialect operations on them.
+
+Vector types and operations are emitted directly as the types, operators and functions of the selected SIMD library
+(operations that the library doesn't provide are computed lane by lane):
+* ``lapis-translate --simd-backend=kokkos`` (the default): Kokkos SIMD. ``vector<N x T>`` becomes ``Kokkos::Experimental::simd<T, N>``
+  and ``vector<N x i1>`` becomes ``Kokkos::Experimental::simd_mask<T, N>``.
+  The vector widths used must be supported by the SIMD architecture enabled in Kokkos (for example,
+  ``vector<4xf64>`` requires AVX2, i.e. ``-DKokkos_ARCH_HSW=ON`` or newer); the generated code checks this with a ``static_assert``.
+  Width 1 is always supported.
+* ``lapis-translate --simd-backend=ekat``: EKAT pack. ``vector<N x T>`` becomes ``ekat::Pack<T, N>`` and ``vector<N x i1>`` becomes ``ekat::Mask<N>``.
+  Any width is supported.
+
+In Python, pass ``simd_backend="kokkos"`` or ``simd_backend="ekat"`` to the ``KokkosBackend`` constructor.
+The EKAT backend requires ``$EKAT_ROOT`` to point to an EKAT installation or source tree (EKAT packs are header-only).
+A memref of vectors such as ``memref<?xvector<4xf64>>`` is passed to and from Python as a NumPy array with an
+extra trailing dimension, with extent equal to the vector width (here, shape ``(n, 4)``).
+
 ## Developer Guide
 ### Adding dialect tests
 see [AddingNewTests.txt](tests/Dialect/AddingNewTests.txt).

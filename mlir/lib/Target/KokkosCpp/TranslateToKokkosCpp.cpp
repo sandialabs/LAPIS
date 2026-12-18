@@ -22,6 +22,7 @@
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Dialect.h"
 #include "mlir/IR/Operation.h"
@@ -31,6 +32,8 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringMap.h"
+#include "llvm/ADT/StringSet.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/TypeSwitch.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/FormatVariadic.h"
@@ -354,6 +357,48 @@ public:
   std::string getSparseSupportFunctionName(StringRef mlirName) {return sparseSupportFunctions[mlirName.str()].second;}
 
   void ensureTypeDeclared(Location loc, Type t);
+
+  // ---- SIMD (MLIR vector type) support ----
+  void setSimdBackend(kokkos::SimdBackend backend) { simdBackend = backend; }
+  kokkos::SimdBackend getSimdBackend() const { return simdBackend; }
+
+  /// Scan op (normally the module) for vector types.
+  /// Returns true if any are used, in which case the SIMD support code must be emitted.
+  /// Also decides the element type used for the mask type of each vector width.
+  bool analyzeVectorTypes(Operation *op);
+
+  /// Emit the SIMD library includes (and for Kokkos SIMD, checks that the vector widths are supported).
+  void emitSimdBoilerplate();
+
+  /// Get the C++ name of a 1-D vector type (Kokkos SIMD or EKAT type, depending on the backend).
+  /// Returns an empty string if the type is not supported.
+  std::string getVectorTypeName(VectorType type);
+
+  /// Get the C++ name of the SIMD vector (or mask, if mask is true) type with element type elem and width n.
+  std::string getSimdTypeName(StringRef elem, int64_t n, bool mask);
+
+  /// The element type of the Kokkos SIMD mask type that represents vector<N x i1>.
+  std::string getMaskElemName(int64_t n);
+
+  /// Emit a vector type, or fail with an error if not supported.
+  LogicalResult emitVectorType(Location loc, VectorType type);
+
+  /// Emit a constant of vector type (from an arith.constant).
+  LogicalResult emitVectorConstant(Location loc, VectorType type, Attribute value);
+
+  /// Emit the name of memref used by op to access its elements. For a DualView,
+  /// this is the host or device view depending on where op executes.
+  LogicalResult emitMemrefAccessName(Operation *op, Value memref);
+
+private:
+  kokkos::SimdBackend simdBackend = kokkos::SimdBackend::Kokkos;
+  // For each vector width N, the element type T of the Kokkos SIMD mask type (simd_mask<T, N>)
+  // used for vector<N x i1>. This is the element type of the (non-mask) vectors with width N,
+  // if there is only one such type in the module. Otherwise a default is chosen
+  // (see getMaskElemName), and masks are converted to the correct type where they are used.
+  llvm::DenseMap<int64_t, Type> maskElemTypes;
+  // All vector types used in the module
+  llvm::SetVector<Type> usedVectorTypes;
 };
 } // namespace
 
@@ -1191,10 +1236,16 @@ static LogicalResult printOperation(KokkosCppEmitter &emitter,
   return success();
 }
 
+static bool isNonSplatVectorConstant(arith::ConstantOp op);
+static LogicalResult printVectorConstantDecl(KokkosCppEmitter &emitter, arith::ConstantOp op);
+
 static LogicalResult printOperation(KokkosCppEmitter &emitter,
                                     arith::ConstantOp constantOp) {
   //Register the constant with the emitter so that it can replace usage of this variable with 
   //an equivalent literal. Don't need to declare the actual SSA variable.
+  //Non-splat vector constants are declared as variables instead.
+  if (isNonSplatVectorConstant(constantOp))
+    return printVectorConstantDecl(emitter, constantOp);
   emitter.registerScalarConstant(constantOp.getResult(), constantOp);
   return success();
 }
@@ -2450,6 +2501,25 @@ static LogicalResult printOperation(KokkosCppEmitter &emitter, ModuleOp moduleOp
   return success();
 }
 
+static bool isMaskType(Type t);
+static std::string getScalarTypeName(Type t);
+// Kokkos SIMD load/store flag: elements need only be aligned as scalars
+static const char *kSimdFlag = "Kokkos::Experimental::simd_flag_default";
+
+// Alignment in bytes that the Python wrapper should ensure for arrays of the given vector type.
+// Kokkos SIMD types may be aligned to their full size (e.g. 32 bytes for AVX2 simd<double>),
+// but EKAT packs only need the alignment of their elements.
+static int getSimdAlignment(KokkosCppEmitter &emitter, VectorType vType) {
+  int elemBytes = std::max<int>(1, vType.getElementTypeBitWidth() / 8);
+  if (emitter.getSimdBackend() == kokkos::SimdBackend::EKAT)
+    return elemBytes;
+  int bytes = elemBytes * vType.getNumElements();
+  int align = 1;
+  while (align < bytes && align < 64)
+    align *= 2;
+  return align;
+}
+
 static LogicalResult printFunctionDeviceLevel(KokkosCppEmitter &emitter, func::FuncOp func) {
   // Need to replace function names in 2 cases:
   //  1. func is a forward declaration for a sparse support function
@@ -2667,6 +2737,12 @@ static LogicalResult printFunctionDeviceLevel(KokkosCppEmitter &emitter, func::F
       if (failed(emitter.emitMemrefType(loc, memrefType, kokkos::MemorySpace::DualView)))
         return func.emitError("Failed to emit result type as DualView");
       emitter << ">** ret" << i;
+    }else if(auto vType = dyn_cast<VectorType>(retType)){
+      // Vector results are copied to an array of the element type
+      std::string elem = getScalarTypeName(vType.getElementType());
+      if(isMaskType(vType) || elem.empty() || vType.getRank() != 1)
+        return func.emitError("Returning this vector type to Python is not supported");
+      emitter << elem << "* ret" << i;
     }else{
       //Assuming it is a scalar primitive
       if(failed(emitter.emitType(loc, retType)))
@@ -2686,6 +2762,14 @@ static LogicalResult printFunctionDeviceLevel(KokkosCppEmitter &emitter, func::F
       if (failed(emitter.emitMemrefType(loc, memrefType, kokkos::MemorySpace::DualView)))
         return func.emitError("Failed to emit param type as DualView");
       emitter << ">* param" << i << "_wrapper";
+    }
+    else if(auto vType = dyn_cast<VectorType>(paramType))
+    {
+      // Vector parameters are passed from Python as arrays of the element type
+      std::string elem = getScalarTypeName(vType.getElementType());
+      if(isMaskType(vType) || elem.empty() || vType.getRank() != 1)
+        return func.emitError("Passing this vector type from Python is not supported");
+      emitter << "const " << elem << "* param" << i << "_ptr";
     }
     else
     {
@@ -2728,6 +2812,16 @@ static LogicalResult printFunctionDeviceLevel(KokkosCppEmitter &emitter, func::F
       emitter << "auto param" << i << " = param" << i << "_wrapper->toView();\n";
       emitter << "param" << i << ".syncHostOnDestroy();\n";
     }
+    else if(auto vType = dyn_cast<VectorType>(paramType))
+    {
+      std::string typeName = emitter.getVectorTypeName(vType);
+      if(emitter.getSimdBackend() == kokkos::SimdBackend::Kokkos)
+        emitter << typeName << " param" << i << "(param" << i << "_ptr, " << kSimdFlag << ");\n";
+      else {
+        emitter << typeName << " param" << i << ";\n";
+        emitter << "for (int lane = 0; lane < " << vType.getNumElements() << "; lane++) param" << i << "[lane] = param" << i << "_ptr[lane];\n";
+      }
+    }
   }
   // Emit the call
   if(numResults)
@@ -2764,6 +2858,14 @@ static LogicalResult printFunctionDeviceLevel(KokkosCppEmitter &emitter, func::F
       else
         emitter << "std::get<" << i << ">(results)";
       emitter << ");\n";
+    }
+    else if(auto vType = dyn_cast<VectorType>(retType))
+    {
+      std::string result = numResults == size_t(1) ? std::string("results") : "std::get<" + std::to_string(i) + ">(results)";
+      if(emitter.getSimdBackend() == kokkos::SimdBackend::Kokkos)
+        emitter << result << ".copy_to(ret" << i << ", " << kSimdFlag << ");\n";
+      else
+        emitter << "for (int lane = 0; lane < " << vType.getNumElements() << "; lane++) ret" << i << "[lane] = " << result << "[lane];\n";
     }
     else
     {
@@ -2926,10 +3028,26 @@ static LogicalResult printFunctionDeviceLevel(KokkosCppEmitter &emitter, func::F
     {
       if(auto memrefType = dyn_cast<MemRefType>(paramType))
       {
-        std::string numpyDType = getNumpyType(memrefType.getElementType());
-        if(!numpyDType.size())
-          return func.emitError("Could not determine corresponding numpy type for memref element type");
-        py_os << "param" << i << " = wrap_array_parameter(param" << i << ", dtype=" << numpyDType << ")\n";
+        if(auto vType = dyn_cast<VectorType>(memrefType.getElementType())) {
+          // Memref of vectors: a numpy array with an extra trailing dimension (the vector width).
+          std::string numpyDType = getNumpyType(vType.getElementType());
+          if(!numpyDType.size() || isMaskType(vType) || vType.getRank() != 1)
+            return func.emitError("Could not determine corresponding numpy type for memref element type");
+          py_os << "param" << i << " = wrap_simd_array_parameter(param" << i << ", dtype=" << numpyDType
+                << ", width=" << vType.getNumElements() << ", align=" << getSimdAlignment(emitter, vType) << ")\n";
+        }
+        else {
+          std::string numpyDType = getNumpyType(memrefType.getElementType());
+          if(!numpyDType.size())
+            return func.emitError("Could not determine corresponding numpy type for memref element type");
+          py_os << "param" << i << " = wrap_array_parameter(param" << i << ", dtype=" << numpyDType << ")\n";
+        }
+      }
+      else if(auto vType = dyn_cast<VectorType>(paramType)) {
+        // Vector: 1-D numpy array (or list, etc.) with one element per lane
+        std::string numpyDType = getNumpyType(vType.getElementType());
+        py_os << "param" << i << " = wrap_simd_parameter(param" << i << ", dtype=" << numpyDType
+              << ", width=" << vType.getNumElements() << ")\n";
       }
       else if(auto structType = dyn_cast<LLVM::LLVMStructType>(paramType)) {
         // Expect this parameter to be a tuple with the correct structure. Flatten it to a numpy array.
@@ -2962,6 +3080,8 @@ static LogicalResult printFunctionDeviceLevel(KokkosCppEmitter &emitter, func::F
     auto retType = ftype.getResult(i);
     if(auto memrefType = dyn_cast<MemRefType>(retType))
     {
+      if(isa<VectorType>(memrefType.getElementType()))
+        return func.emitError("Returning memrefs of vectors to Python is not supported yet");
       int rank = memrefType.hasRank() ? memrefType.getShape().size() : 1;
       py_os << "ret" << i << " = ParameterWrapper.empty(" << getCtypesType(memrefType.getElementType()) << ")\n";
     }
@@ -2979,6 +3099,10 @@ static LogicalResult printFunctionDeviceLevel(KokkosCppEmitter &emitter, func::F
       if(!numpyDType.size())
         return func.emitError("Could not determine corresponding numpy type for result scalar type");
       py_os << "ret" << i << " = ParameterWrapper.empty(" << numpyDType << ")\n";
+    }
+    else if(auto vType = dyn_cast<VectorType>(retType)) {
+      // Vector result: 1-D numpy array with one element per lane
+      py_os << "ret" << i << " = numpy.zeros(" << vType.getNumElements() << ", dtype=" << getNumpyType(vType.getElementType()) << ")\n";
     }
     else
     {
@@ -3037,12 +3161,24 @@ static LogicalResult printFunctionDeviceLevel(KokkosCppEmitter &emitter, func::F
       //Structs are flattened to 1D Numpy arrays
       py_os << "param" << i << ".asnumpy().ctypes.data_as(ctypes.c_void_p)";
     }
+    else if(isa<VectorType>(paramType))
+    {
+      //Vectors are 1D Numpy arrays
+      py_os << "param" << i << ".ctypes.data_as(ctypes.c_void_p)";
+    }
     else {
       //Scalar
       py_os << "param" << i;
     }
   }
   py_os << ")\n";
+  // Memrefs of vectors may have been copied to satisfy alignment requirements; copy results back.
+  for(size_t i = 0; i < numParams; i++)
+  {
+    auto memrefType = dyn_cast<MemRefType>(ftype.getInput(i));
+    if(memrefType && isa<VectorType>(memrefType.getElementType()))
+      py_os << "finish_simd_array_parameter(param" << i << ")\n";
+  }
   // Finally, generate the return statement.
   // Note that we return a scalar if a single result is returned.
   if(numResults)
@@ -3064,6 +3200,11 @@ static LogicalResult printFunctionDeviceLevel(KokkosCppEmitter &emitter, func::F
       else if(auto structType = dyn_cast<LLVM::LLVMStructType>(retType)) {
         int idx = 0;
         genStructUnflatten("ret" + std::to_string(i), idx, structType);
+      }
+      else if(isa<VectorType>(retType))
+      {
+        //Return the whole array of lanes
+        py_os << "ret" << i;
       }
       else
       {
@@ -3608,6 +3749,8 @@ KokkosCppEmitter::emitValue(Value val)
   {
     arith::ConstantOp op = getScalarConstantOp(val);
     Attribute value = op.getValue();
+    if(auto vType = dyn_cast<VectorType>(val.getType()))
+      return emitVectorConstant(op.getLoc(), vType, value);
     return emitAttribute(op.getLoc(), value);
   }
   else
@@ -4250,6 +4393,1532 @@ static LogicalResult printOperation(KokkosCppEmitter &emitter,
   return success();
 }
 
+//===----------------------------------------------------------------------===//
+// SIMD support: MLIR vector types and the vector dialect
+//
+// 1-D vectors are emitted directly as the types of the selected SIMD library:
+//  - Kokkos SIMD (the default):
+//      vector<N x T>  -> Kokkos::Experimental::simd<T, N>
+//      vector<N x i1> -> Kokkos::Experimental::simd_mask<T, N>
+//    (basic_simd/basic_simd_mask<T, simd_abi::scalar> if N == 1). Kokkos masks
+//    are typed by the element type of the values they are used with; T is the
+//    module's only element type for width N if there is one (see analyzeVectorTypes),
+//    and masks are converted where they're used with other types.
+//  - EKAT:
+//      vector<N x T>  -> ekat::Pack<T, N>
+//      vector<N x i1> -> ekat::Mask<N>
+// Operations are emitted as the library's own operators and functions wherever it
+// provides them. Operations that the library doesn't provide are computed lane by
+// lane: for Kokkos SIMD using the generator constructor
+//   V v = V([&](std::size_t lane) { return <lane expression>; });
+// and for EKAT using a loop over the lanes
+//   V v;
+//   for (int lane = 0; lane < N; lane++) v[lane] = <lane expression>;
+//===----------------------------------------------------------------------===//
+
+std::optional<kokkos::SimdBackend> kokkos::parseSimdBackend(llvm::StringRef name) {
+  std::string lower = name.lower();
+  if (lower == "kokkos" || lower == "kokkos::simd" || lower == "kokkos_simd")
+    return kokkos::SimdBackend::Kokkos;
+  if (lower == "ekat" || lower == "ekat::pack" || lower == "ekat_pack")
+    return kokkos::SimdBackend::EKAT;
+  return std::nullopt;
+}
+
+// C++ name of a scalar type (as emitted by emitType), or empty if not a supported scalar.
+static std::string getScalarTypeName(Type t) {
+  if (auto iType = dyn_cast<IntegerType>(t)) {
+    switch (iType.getWidth()) {
+    case 1:
+      return "bool";
+    case 8:
+    case 16:
+    case 32:
+    case 64:
+      return std::string(shouldMapToUnsigned(iType.getSignedness()) ? "uint" : "int") +
+             std::to_string(iType.getWidth()) + "_t";
+    default:
+      return "";
+    }
+  }
+  if (auto fType = dyn_cast<FloatType>(t)) {
+    if (fType.getWidth() == 32)
+      return "float";
+    if (fType.getWidth() == 64)
+      return "double";
+    return "";
+  }
+  if (isa<IndexType>(t))
+    return "size_t";
+  return "";
+}
+
+// C++ name of the unsigned version of integer type t (bool for i1).
+static std::string getUnsignedTypeName(Type t) {
+  if (auto iType = dyn_cast<IntegerType>(t)) {
+    if (iType.getWidth() == 1)
+      return "bool";
+    return "uint" + std::to_string(iType.getWidth()) + "_t";
+  }
+  if (isa<IndexType>(t))
+    return "size_t";
+  return getScalarTypeName(t);
+}
+
+static bool isMaskType(Type t) {
+  auto vType = dyn_cast<VectorType>(t);
+  return vType && vType.getElementType().isInteger(1);
+}
+
+bool KokkosCppEmitter::analyzeVectorTypes(Operation *root) {
+  usedVectorTypes.clear();
+  // Element types (other than i1) seen for each vector width
+  llvm::DenseMap<int64_t, llvm::SmallSetVector<Type, 2>> elemTypes;
+  auto visitType = [&](Type t, auto &self) -> void {
+    if (auto vType = dyn_cast<VectorType>(t)) {
+      usedVectorTypes.insert(vType);
+      if (!vType.getElementType().isInteger(1))
+        elemTypes[vType.getNumElements()].insert(vType.getElementType());
+    } else if (auto mrType = dyn_cast<MemRefType>(t)) {
+      self(mrType.getElementType(), self);
+    } else if (auto fType = dyn_cast<FunctionType>(t)) {
+      for (Type sub : fType.getInputs())
+        self(sub, self);
+      for (Type sub : fType.getResults())
+        self(sub, self);
+    }
+  };
+  root->walk([&](Operation *op) {
+    for (Type t : op->getResultTypes())
+      visitType(t, visitType);
+    for (Type t : op->getOperandTypes())
+      visitType(t, visitType);
+    for (Region &r : op->getRegions())
+      for (Block &b : r)
+        for (BlockArgument arg : b.getArguments())
+          visitType(arg.getType(), visitType);
+    if (auto global = dyn_cast<memref::GlobalOp>(op))
+      visitType(global.getType(), visitType);
+    if (auto func = dyn_cast<func::FuncOp>(op))
+      visitType(func.getFunctionType(), visitType);
+  });
+  maskElemTypes.clear();
+  for (auto &entry : elemTypes) {
+    if (entry.second.size() == 1)
+      maskElemTypes[entry.first] = entry.second.front();
+  }
+  return !usedVectorTypes.empty();
+}
+
+void KokkosCppEmitter::emitSimdBoilerplate() {
+  if (simdBackend == kokkos::SimdBackend::EKAT) {
+    *this << "#include <ekat_pack.hpp>\n";
+    *this << "#include <ekat_pack_math.hpp>\n";
+    return;
+  }
+  *this << "#include <Kokkos_SIMD.hpp>\n";
+  // Kokkos::Experimental::simd<T, N> only has N lanes if the enabled SIMD architecture
+  // supports that. Check this for each type used, for a clear error message.
+  llvm::StringSet<> checked;
+  for (Type t : usedVectorTypes) {
+    auto vType = cast<VectorType>(t);
+    int64_t n = vType.getNumElements();
+    if (vType.getRank() != 1 || vType.isScalable() || n == 1)
+      continue;
+    std::string elem =
+        isMaskType(vType) ? getMaskElemName(n) : getScalarTypeName(vType.getElementType());
+    if (elem.empty())
+      continue;
+    std::string simdType = getSimdTypeName(elem, n, false);
+    if (!checked.insert(simdType).second)
+      continue;
+    *this << "static_assert(" << simdType << "::size() == " << n
+          << ", \"The enabled Kokkos SIMD architecture does not provide " << n << " lanes of "
+          << elem << ". Enable one that does (e.g. Kokkos_ARCH_HSW for AVX2), or use the EKAT SIMD backend.\");\n";
+  }
+}
+
+std::string KokkosCppEmitter::getMaskElemName(int64_t n) {
+  auto it = maskElemTypes.find(n);
+  if (it != maskElemTypes.end() && it->second) {
+    std::string name = getScalarTypeName(it->second);
+    if (!name.empty())
+      return name;
+  }
+  // Pick an element type that has a native ABI with N lanes on common architectures
+  return n > 4 ? "float" : "double";
+}
+
+std::string KokkosCppEmitter::getSimdTypeName(StringRef elem, int64_t n, bool mask) {
+  std::string width = std::to_string(n);
+  if (simdBackend == kokkos::SimdBackend::EKAT) {
+    if (mask)
+      return "ekat::Mask<" + width + ">";
+    return "ekat::Pack<" + elem.str() + ", " + width + ">";
+  }
+  // Kokkos::Experimental::simd<T, 1> doesn't select the single-lane (scalar) ABI on
+  // every architecture, so name it explicitly.
+  if (n == 1)
+    return std::string("Kokkos::Experimental::basic_simd") + (mask ? "_mask" : "") + "<" +
+           elem.str() + ", Kokkos::Experimental::simd_abi::scalar>";
+  return std::string("Kokkos::Experimental::simd") + (mask ? "_mask" : "") + "<" + elem.str() +
+         ", " + width + ">";
+}
+
+std::string KokkosCppEmitter::getVectorTypeName(VectorType type) {
+  if (type.getRank() != 1 || type.isScalable())
+    return "";
+  int64_t n = type.getNumElements();
+  Type elem = type.getElementType();
+  if (elem.isInteger(1))
+    return getSimdTypeName(getMaskElemName(n), n, true);
+  if (!isa<IntegerType, FloatType>(elem))
+    return "";
+  std::string elemName = getScalarTypeName(elem);
+  if (elemName.empty())
+    return "";
+  return getSimdTypeName(elemName, n, false);
+}
+
+LogicalResult KokkosCppEmitter::emitVectorType(Location loc, VectorType type) {
+  std::string name = getVectorTypeName(type);
+  if (name.empty())
+    return emitError(loc, "cannot emit vector type ")
+           << type << " (only 1-D, fixed-length vectors of integers or floats are supported)";
+  *this << name;
+  return success();
+}
+
+// Is this the value of an arith.constant with a non-splat vector value?
+// These are declared as variables (see printVectorConstantDecl), while splat
+// constants are emitted inline (V(x)) where they're used.
+static bool isNonSplatVectorConstant(arith::ConstantOp op) {
+  if (!isa<VectorType>(op.getType()))
+    return false;
+  auto dense = dyn_cast<DenseElementsAttr>(op.getValue());
+  return dense && !dense.isSplat();
+}
+
+LogicalResult KokkosCppEmitter::emitVectorConstant(Location loc, VectorType type, Attribute value) {
+  auto dense = dyn_cast<DenseElementsAttr>(value);
+  if (!dense || !dense.isSplat())
+    return emitError(loc, "expected a splat vector constant");
+  if (failed(emitVectorType(loc, type)))
+    return failure();
+  *this << "(";
+  if (failed(emitAttribute(loc, dense.getSplatValue<Attribute>())))
+    return failure();
+  *this << ")";
+  return success();
+}
+
+LogicalResult KokkosCppEmitter::emitMemrefAccessName(Operation *op, Value memref) {
+  if (failed(emitValue(memref)))
+    return op->emitError("memref operand not in scope");
+  if (kokkos::getMemSpace(memref, emittingTeamLevel()) == kokkos::MemorySpace::DualView) {
+    // Which view to access depends if we are in host or device context
+    if (kokkos::getOpExecutionSpace(op) == kokkos::ExecutionSpace::Device)
+      *this << "_d";
+    else
+      *this << "_h";
+  }
+  return success();
+}
+
+// Is any operand or result of op a vector?
+static bool hasVectorOperandOrResult(Operation &op) {
+  for (Type t : op.getOperandTypes())
+    if (isa<VectorType>(t))
+      return true;
+  for (Type t : op.getResultTypes())
+    if (isa<VectorType>(t))
+      return true;
+  return false;
+}
+
+static bool isEkat(KokkosCppEmitter &emitter) {
+  return emitter.getSimdBackend() == kokkos::SimdBackend::EKAT;
+}
+
+static LogicalResult emitValueList(KokkosCppEmitter &emitter, ValueRange values) {
+  return interleaveCommaWithError(values, emitter.ostream(),
+                                  [&](Value v) { return emitter.emitValue(v); });
+}
+
+// If v is a constant vector where every element is the same, return that element.
+static Attribute getSplatConstant(Value v) {
+  DenseElementsAttr attr;
+  if (!isa<VectorType>(v.getType()) || !matchPattern(v, m_Constant(&attr)) || !attr.isSplat())
+    return {};
+  return attr.getSplatValue<Attribute>();
+}
+
+// If v is a constant where every element is true (i1 vector) return true.
+static bool isAllTrueConstant(Value v) {
+  Attribute splat = getSplatConstant(v);
+  auto intAttr = dyn_cast_or_null<IntegerAttr>(splat);
+  return intAttr && intAttr.getType().isInteger(1) && intAttr.getValue().getBoolValue();
+}
+
+// Emit lane `lane` of v. If lane is empty, emit the whole value instead.
+// A scalar v is used as-is for each lane, and a splat constant is emitted as its element.
+static LogicalResult emitLane(KokkosCppEmitter &emitter, Value v, StringRef lane) {
+  if (lane.empty() || !isa<VectorType>(v.getType()))
+    return emitter.emitValue(v);
+  if (Attribute splat = getSplatConstant(v))
+    return emitter.emitAttribute(v.getLoc(), splat);
+  if (failed(emitter.emitValue(v)))
+    return failure();
+  emitter << "[" << lane << "]";
+  return success();
+}
+
+// Emit an expression given by a format string, where:
+//  $0-$9: lane `lane` of the operand with that index (or whole operand, if lane is empty)
+//  $T: the C++ element type of the result ("bool" for masks)
+//  $U: the unsigned C++ type corresponding to the element type of operand 0
+//  $L: the lane index
+static LogicalResult emitFormat(KokkosCppEmitter &emitter, Operation *op, StringRef fmt,
+                                StringRef lane) {
+  for (size_t i = 0; i < fmt.size(); i++) {
+    char c = fmt[i];
+    if (c == '$' && i + 1 < fmt.size()) {
+      char d = fmt[++i];
+      if (d >= '0' && d <= '9') {
+        if (failed(emitLane(emitter, op->getOperand(d - '0'), lane)))
+          return failure();
+      } else if (d == 'T') {
+        emitter << getScalarTypeName(getElementTypeOrSelf(op->getResult(0).getType()));
+      } else if (d == 'U') {
+        emitter << getUnsignedTypeName(getElementTypeOrSelf(op->getOperand(0).getType()));
+      } else if (d == 'L') {
+        emitter << lane;
+      } else {
+        emitter << c << d;
+      }
+      continue;
+    }
+    emitter << c;
+  }
+  return success();
+}
+
+using LaneExprFn = llvm::function_ref<LogicalResult(StringRef lane)>;
+
+// Declare result (a vector or mask), computing each lane with laneExpr.
+// prologue (optional) emits statements before the lane expression; only for Kokkos SIMD.
+static LogicalResult printLanewise(KokkosCppEmitter &emitter, Location loc, Value result,
+                                   LaneExprFn laneExpr,
+                                   llvm::function_ref<LogicalResult()> prologue = nullptr) {
+  auto vType = cast<VectorType>(result.getType());
+  std::string typeName = emitter.getVectorTypeName(vType);
+  if (typeName.empty())
+    return emitter.emitVectorType(loc, vType);
+  if (!isEkat(emitter)) {
+    // Kokkos SIMD: generator constructor
+    if (failed(emitter.emitVariableDeclaration(loc, result, false)))
+      return failure();
+    emitter << " = " << typeName << "([&](std::size_t lane) { ";
+    if (prologue && failed(prologue()))
+      return failure();
+    emitter << "return ";
+    if (failed(laneExpr("lane")))
+      return failure();
+    emitter << "; })";
+    return success();
+  }
+  // EKAT: loop over lanes
+  if (failed(emitter.emitVariableDeclaration(loc, result, true)))
+    return failure();
+  StringRef name = emitter.getOrCreateName(result);
+  emitter << "for (int lane = 0; lane < " << vType.getNumElements() << "; lane++) ";
+  if (isMaskType(vType)) {
+    emitter << name << ".set(lane, ";
+    if (failed(laneExpr("lane")))
+      return failure();
+    emitter << ")";
+  } else {
+    emitter << name << "[lane] = ";
+    if (failed(laneExpr("lane")))
+      return failure();
+  }
+  return success();
+}
+
+// Result of op (a vector) computed lane by lane using a format string (see emitFormat).
+static LogicalResult printLanewiseFormat(KokkosCppEmitter &emitter, Operation *op,
+                                         StringRef fmt) {
+  return printLanewise(emitter, op->getLoc(), op->getResult(0),
+                       [&](StringRef lane) { return emitFormat(emitter, op, fmt, lane); });
+}
+
+// Result of op computed from whole operands using a format string (see emitFormat).
+static LogicalResult printWholeFormat(KokkosCppEmitter &emitter, Operation *op, StringRef fmt) {
+  if (failed(emitter.emitAssignPrefix(*op)))
+    return failure();
+  return emitFormat(emitter, op, fmt, "");
+}
+
+static LogicalResult printLanewiseOrWhole(KokkosCppEmitter &emitter, Operation &op, bool whole,
+                                          StringRef fmt) {
+  return whole ? printWholeFormat(emitter, &op, fmt) : printLanewiseFormat(emitter, &op, fmt);
+}
+
+// Emit fmt, where "$<c>" is emitted by placeholder(c).
+static LogicalResult emitWithPlaceholders(KokkosCppEmitter &emitter, StringRef fmt,
+                                          llvm::function_ref<LogicalResult(char)> placeholder) {
+  for (size_t i = 0; i < fmt.size(); i++) {
+    if (fmt[i] == '$' && i + 1 < fmt.size()) {
+      if (failed(placeholder(fmt[++i])))
+        return failure();
+      continue;
+    }
+    emitter << fmt[i];
+  }
+  return success();
+}
+
+// Emit "<result decl> = fn(operands...)"
+static LogicalResult printCall(KokkosCppEmitter &emitter, Operation *op, StringRef fn) {
+  if (failed(emitter.emitAssignPrefix(*op)))
+    return failure();
+  emitter << fn << "(";
+  if (failed(emitValueList(emitter, op->getOperands())))
+    return failure();
+  emitter << ")";
+  return success();
+}
+
+// Emit a lane-by-lane fold of a vector into the scalar result of op:
+//   T r = <init>;
+//   for (int lane = 0; lane < N; lane++) r = <combine(r, vec[lane])>;
+static LogicalResult printFold(KokkosCppEmitter &emitter, Operation *op, Value vec,
+                               llvm::function_ref<LogicalResult()> init, StringRef combineFmt) {
+  Value result = op->getResult(0);
+  if (failed(emitter.emitVariableDeclaration(op->getLoc(), result, false)))
+    return failure();
+  emitter << " = ";
+  if (failed(init()))
+    return failure();
+  emitter << ";\n";
+  std::string name = emitter.getOrCreateName(result).str();
+  emitter << "for (int lane = 0; lane < " << cast<VectorType>(vec.getType()).getNumElements()
+          << "; lane++) " << name << " = ";
+  // combineFmt: $a is the accumulator, $v is the lane of vec
+  return emitWithPlaceholders(emitter, combineFmt, [&](char c) -> LogicalResult {
+    if (c == 'a') {
+      emitter << name;
+      return success();
+    }
+    return emitLane(emitter, vec, "lane");
+  });
+}
+
+// Emit mask m, converted if needed to the Kokkos mask type that goes with
+// element type elem (Kokkos masks are typed by element type; EKAT masks aren't).
+static LogicalResult emitMaskFor(KokkosCppEmitter &emitter, Value m, StringRef elem) {
+  int64_t n = cast<VectorType>(m.getType()).getNumElements();
+  if (isEkat(emitter) || emitter.getMaskElemName(n) == elem)
+    return emitter.emitValue(m);
+  emitter << emitter.getSimdTypeName(elem, n, true) << "([&](std::size_t lane) { return bool(";
+  if (failed(emitLane(emitter, m, "lane")))
+    return failure();
+  emitter << "); })";
+  return success();
+}
+
+// Map a math dialect op to the name of the corresponding Kokkos (scalar) math function.
+// Returns empty if not supported.
+static StringRef getMathFunctionName(Operation &op) {
+  StringRef name = op.getName().getStringRef();
+  if (!name.consume_front("math."))
+    return "";
+  if (name == "absf" || name == "absi")
+    return "abs";
+  if (name == "powf")
+    return "pow";
+  // Round to nearest, ties to even (the default rounding mode)
+  if (name == "roundeven")
+    return "nearbyint";
+  static const llvm::StringSet<> supported = {
+      "sqrt", "rsqrt", "exp", "exp2", "expm1", "log", "log2", "log10", "log1p",
+      "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sinh", "cosh",
+      "tanh", "asinh", "acosh", "atanh", "erf", "erfc", "cbrt", "fma",
+      "copysign", "floor", "ceil", "round", "trunc"};
+  if (supported.contains(name))
+    return name;
+  return "";
+}
+
+// Scalar math functions that don't have a dedicated printer: Kokkos::name(args...)
+static LogicalResult printScalarMathFunction(KokkosCppEmitter &emitter, Operation &op) {
+  StringRef fn = getMathFunctionName(op);
+  if (fn.empty() || op.getNumResults() != 1)
+    return op.emitOpError("Kokkos emitter doesn't know how to output op of this type");
+  if (failed(emitter.emitAssignPrefix(op)))
+    return failure();
+  if (fn == "rsqrt") {
+    if (failed(emitter.emitType(op.getLoc(), op.getResult(0).getType())))
+      return failure();
+    emitter << "(1) / Kokkos::sqrt(";
+  } else {
+    emitter << "Kokkos::" << fn << "(";
+  }
+  if (failed(emitValueList(emitter, op.getOperands())))
+    return failure();
+  emitter << ")";
+  return success();
+}
+
+// Math functions on vectors.
+static LogicalResult printVectorMath(KokkosCppEmitter &emitter, Operation &op) {
+  StringRef name = op.getName().getStringRef();
+  StringRef fn = getMathFunctionName(op);
+  if (fn.empty())
+    return op.emitOpError("Kokkos emitter doesn't know how to output this op with vector operands/results");
+  // Functions that the SIMD library overloads for its types
+  static const llvm::StringSet<> kokkosSimdMath = {
+      "abs", "exp", "exp2", "log", "log10", "log2", "sqrt", "cbrt", "sin", "cos", "tan",
+      "asin", "acos", "atan", "sinh", "cosh", "tanh", "asinh", "acosh", "atanh", "erf",
+      "erfc", "pow", "atan2", "copysign", "fma", "floor", "ceil", "trunc"};
+  static const llvm::StringSet<> ekatPackMath = {
+      "abs", "exp", "expm1", "log", "log10", "sqrt", "cbrt", "tanh", "erf", "pow"};
+  bool ekat = isEkat(emitter);
+  StringRef ns = ekat ? "ekat::" : "Kokkos::";
+  if (fn == "rsqrt") {
+    std::string typeName = emitter.getVectorTypeName(cast<VectorType>(op.getResult(0).getType()));
+    return printWholeFormat(emitter, &op, typeName + "(1) / " + ns.str() + "sqrt($0)");
+  }
+  // Kokkos SIMD's round() rounds to nearest, ties to even
+  if (!ekat && name == "math.roundeven")
+    return printCall(emitter, &op, "Kokkos::round");
+  if (ekat ? ekatPackMath.contains(fn) : kokkosSimdMath.contains(fn))
+    return printCall(emitter, &op, (ns + fn).str());
+  // Others are computed lane by lane with the scalar Kokkos math functions
+  std::string fmt = ("Kokkos::" + fn + "(").str();
+  for (unsigned i = 0; i < op.getNumOperands(); i++)
+    fmt += (i ? ", $" : "$") + std::to_string(i);
+  fmt += ")";
+  return printLanewiseFormat(emitter, &op, fmt);
+}
+
+// Format strings (see emitFormat) for arith.cmpf predicates.
+// These are valid both for whole vectors (with the SIMD library's operators) and lanes.
+static StringRef getCmpFFormat(arith::CmpFPredicate pred) {
+  using P = arith::CmpFPredicate;
+  switch (pred) {
+  case P::AlwaysFalse:
+    return "";
+  case P::AlwaysTrue:
+    return "";
+  case P::OEQ:
+    return "$0 == $1";
+  case P::OGT:
+    return "$0 > $1";
+  case P::OGE:
+    return "$0 >= $1";
+  case P::OLT:
+    return "$0 < $1";
+  case P::OLE:
+    return "$0 <= $1";
+  // Ordered and not equal
+  case P::ONE:
+    return "($0 < $1) || ($0 > $1)";
+  // Neither operand is NaN
+  case P::ORD:
+    return "($0 == $0) && ($1 == $1)";
+  // Unordered predicates: true if either operand is NaN, or the comparison is true.
+  // These are the negations of the opposite ordered comparisons.
+  case P::UEQ:
+    return "!(($0 < $1) || ($0 > $1))";
+  case P::UGT:
+    return "!($0 <= $1)";
+  case P::UGE:
+    return "!($0 < $1)";
+  case P::ULT:
+    return "!($0 >= $1)";
+  case P::ULE:
+    return "!($0 > $1)";
+  case P::UNE:
+    return "$0 != $1";
+  case P::UNO:
+    return "($0 != $0) || ($1 != $1)";
+  }
+  return "";
+}
+
+// Comparison of vectors, giving a mask.
+static LogicalResult printVectorCmp(KokkosCppEmitter &emitter, Operation *op, StringRef fmt,
+                                    bool forceLanewise) {
+  auto maskType = cast<VectorType>(op->getResult(0).getType());
+  auto operandType = cast<VectorType>(op->getOperand(0).getType());
+  // The library's comparison operators give the right mask type for EKAT (only one mask
+  // type per width), and for Kokkos if the mask element type matches the operands.
+  bool whole = !forceLanewise &&
+               (isEkat(emitter) || emitter.getMaskElemName(maskType.getNumElements()) ==
+                                        getScalarTypeName(operandType.getElementType()));
+  if (whole)
+    return printWholeFormat(emitter, op, fmt);
+  return printLanewiseFormat(emitter, op, fmt);
+}
+
+static LogicalResult printVectorCmpF(KokkosCppEmitter &emitter, arith::CmpFOp op) {
+  using P = arith::CmpFPredicate;
+  if (op.getPredicate() == P::AlwaysFalse || op.getPredicate() == P::AlwaysTrue) {
+    if (failed(emitter.emitAssignPrefix(*op)))
+      return failure();
+    if (failed(emitter.emitType(op.getLoc(), op.getType())))
+      return failure();
+    emitter << "(" << (op.getPredicate() == P::AlwaysTrue ? "true" : "false") << ")";
+    return success();
+  }
+  return printVectorCmp(emitter, op, getCmpFFormat(op.getPredicate()), false);
+}
+
+static LogicalResult printVectorCmpI(KokkosCppEmitter &emitter, arith::CmpIOp op) {
+  using P = arith::CmpIPredicate;
+  switch (op.getPredicate()) {
+  case P::eq:
+    return printVectorCmp(emitter, op, "$0 == $1", false);
+  case P::ne:
+    return printVectorCmp(emitter, op, "$0 != $1", false);
+  case P::slt:
+    return printVectorCmp(emitter, op, "$0 < $1", false);
+  case P::sle:
+    return printVectorCmp(emitter, op, "$0 <= $1", false);
+  case P::sgt:
+    return printVectorCmp(emitter, op, "$0 > $1", false);
+  case P::sge:
+    return printVectorCmp(emitter, op, "$0 >= $1", false);
+  // Unsigned comparisons of signed lanes
+  case P::ult:
+    return printVectorCmp(emitter, op, "$U($0) < $U($1)", true);
+  case P::ule:
+    return printVectorCmp(emitter, op, "$U($0) <= $U($1)", true);
+  case P::ugt:
+    return printVectorCmp(emitter, op, "$U($0) > $U($1)", true);
+  case P::uge:
+    return printVectorCmp(emitter, op, "$U($0) >= $U($1)", true);
+  }
+  return op.emitError("unhandled arith.cmpi predicate");
+}
+
+static LogicalResult printVectorSelect(KokkosCppEmitter &emitter, arith::SelectOp op) {
+  Value cond = op.getCondition();
+  if (!isa<VectorType>(cond.getType())) {
+    // Scalar condition chooses between two vectors
+    return printWholeFormat(emitter, op, "$0 ? $1 : $2");
+  }
+  auto vType = cast<VectorType>(op.getType());
+  if (isMaskType(vType))
+    return printLanewiseFormat(emitter, op, "$0 ? $1 : $2");
+  if (failed(emitter.emitAssignPrefix(*op)))
+    return failure();
+  if (isEkat(emitter)) {
+    // Pack(mask, a, b): lane i is a[i] if mask[i], otherwise b[i]
+    if (failed(emitter.emitVectorType(op.getLoc(), vType)))
+      return failure();
+    emitter << "(";
+  } else {
+    emitter << "Kokkos::Experimental::condition(";
+  }
+  if (failed(emitMaskFor(emitter, cond, getScalarTypeName(vType.getElementType()))))
+    return failure();
+  emitter << ", ";
+  if (failed(emitValueList(emitter, {op.getTrueValue(), op.getFalseValue()})))
+    return failure();
+  emitter << ")";
+  return success();
+}
+
+// Element type conversions (arith.sitofp, arith.extf, ...)
+static LogicalResult printVectorConversion(KokkosCppEmitter &emitter, Operation &op) {
+  Type src = op.getOperand(0).getType();
+  Type dst = op.getResult(0).getType();
+  bool fromMask = isMaskType(src);
+  if (isMaskType(dst)) {
+    // Integer to i1: keep the lowest bit
+    return printLanewiseFormat(emitter, &op, "($0 & 1) != 0");
+  }
+  if (isa<arith::UIToFPOp, arith::ExtUIOp, arith::IndexCastUIOp>(op))
+    return printLanewiseFormat(emitter, &op, "$T($U($0))");
+  if (isa<arith::FPToUIOp>(op))
+    return printLanewiseFormat(emitter, &op, "$0 <= 0 ? $T(0) : $T($0)");
+  if (fromMask) {
+    // Signed i1 values are 0 and -1
+    return printLanewiseFormat(emitter, &op, "-$T($0)");
+  }
+  // EKAT packs convert between element types with an explicit constructor
+  if (isEkat(emitter)) {
+    std::string typeName = emitter.getVectorTypeName(cast<VectorType>(dst));
+    return printWholeFormat(emitter, &op, typeName + "($0)");
+  }
+  return printLanewiseFormat(emitter, &op, "$T($0)");
+}
+
+// Arith and math dialect ops where at least one operand or result is a vector.
+static LogicalResult printVectorArithOrMath(KokkosCppEmitter &emitter, Operation &op) {
+  bool ekat = isEkat(emitter);
+  auto resultType = [&]() { return op.getResult(0).getType(); };
+  StringRef minMaxNS = ekat ? "ekat::" : "Kokkos::";
+  return llvm::TypeSwitch<Operation *, LogicalResult>(&op)
+      // Operators overloaded by both libraries
+      .Case<arith::AddFOp, arith::AddIOp>([&](auto) { return printWholeFormat(emitter, &op, "$0 + $1"); })
+      .Case<arith::SubFOp, arith::SubIOp>([&](auto) { return printWholeFormat(emitter, &op, "$0 - $1"); })
+      .Case<arith::MulFOp, arith::MulIOp>([&](auto) { return printWholeFormat(emitter, &op, "$0 * $1"); })
+      .Case<arith::DivFOp, arith::DivSIOp>([&](auto) { return printWholeFormat(emitter, &op, "$0 / $1"); })
+      .Case<arith::NegFOp>([&](auto) { return printWholeFormat(emitter, &op, "-$0"); })
+      // Shifts: Kokkos SIMD overloads these for integer types
+      .Case<arith::ShLIOp>([&](auto) {
+        return printLanewiseOrWhole(emitter, op, !ekat, "$0 << $1");
+      })
+      .Case<arith::ShRSIOp>([&](auto) {
+        return printLanewiseOrWhole(emitter, op, !ekat, "$0 >> $1");
+      })
+      .Case<arith::ShRUIOp>([&](auto) { return printLanewiseFormat(emitter, &op, "$T($U($0) >> $1)"); })
+      .Case<arith::DivUIOp>([&](auto) { return printLanewiseFormat(emitter, &op, "$T($U($0) / $U($1))"); })
+      .Case<arith::RemSIOp>([&](auto) { return printLanewiseFormat(emitter, &op, "$0 % $1"); })
+      .Case<arith::RemUIOp>([&](auto) { return printLanewiseFormat(emitter, &op, "$T($U($0) % $U($1))"); })
+      .Case<arith::RemFOp>([&](auto) { return printLanewiseFormat(emitter, &op, "Kokkos::fmod($0, $1)"); })
+      // min/max: both libraries provide these
+      .Case<arith::MinSIOp, arith::MinNumFOp>([&](auto) { return printCall(emitter, &op, (minMaxNS + "min").str()); })
+      .Case<arith::MaxSIOp, arith::MaxNumFOp>([&](auto) { return printCall(emitter, &op, (minMaxNS + "max").str()); })
+      .Case<arith::MinUIOp>([&](auto) { return printLanewiseFormat(emitter, &op, "$U($0) < $U($1) ? $0 : $1"); })
+      .Case<arith::MaxUIOp>([&](auto) { return printLanewiseFormat(emitter, &op, "$U($0) > $U($1) ? $0 : $1"); })
+      // minimumf/maximumf propagate NaN
+      .Case<arith::MinimumFOp>([&](auto) { return printLanewiseFormat(emitter, &op, "(Kokkos::isnan($0) || $0 < $1) ? $0 : $1"); })
+      .Case<arith::MaximumFOp>([&](auto) { return printLanewiseFormat(emitter, &op, "(Kokkos::isnan($0) || $0 > $1) ? $0 : $1"); })
+      // Bitwise operations, and logical operations on masks
+      .Case<arith::AndIOp>([&](auto) {
+        if (isMaskType(resultType()))
+          return printWholeFormat(emitter, &op, "$0 && $1");
+        return printLanewiseFormat(emitter, &op, "$0 & $1");
+      })
+      .Case<arith::OrIOp>([&](auto) {
+        if (isMaskType(resultType()))
+          return printWholeFormat(emitter, &op, "$0 || $1");
+        return printLanewiseFormat(emitter, &op, "$0 | $1");
+      })
+      .Case<arith::XOrIOp>([&](arith::XOrIOp xorOp) {
+        if (!isMaskType(resultType()))
+          return printLanewiseFormat(emitter, &op, "$0 ^ $1");
+        // xor with all true is logical not
+        if (isAllTrueConstant(xorOp.getRhs()))
+          return printWholeFormat(emitter, &op, "!$0");
+        if (isAllTrueConstant(xorOp.getLhs()))
+          return printWholeFormat(emitter, &op, "!$1");
+        return printLanewiseFormat(emitter, &op, "$0 != $1");
+      })
+      .Case<arith::CmpFOp>([&](arith::CmpFOp cmp) { return printVectorCmpF(emitter, cmp); })
+      .Case<arith::CmpIOp>([&](arith::CmpIOp cmp) { return printVectorCmpI(emitter, cmp); })
+      .Case<arith::SelectOp>([&](arith::SelectOp select) { return printVectorSelect(emitter, select); })
+      // Conversions
+      .Case<arith::SIToFPOp, arith::FPToSIOp, arith::ExtFOp, arith::TruncFOp, arith::ExtSIOp,
+            arith::TruncIOp, arith::IndexCastOp, arith::UIToFPOp, arith::ExtUIOp,
+            arith::IndexCastUIOp, arith::FPToUIOp>(
+          [&](auto) { return printVectorConversion(emitter, op); })
+      .Default([&](Operation *) -> LogicalResult {
+        if (isa_and_nonnull<math::MathDialect>(op.getDialect()))
+          return printVectorMath(emitter, op);
+        return op.emitOpError("Kokkos emitter doesn't know how to output this op with vector operands/results");
+      });
+}
+
+// Get the 1-D vector type of v, or emit an error.
+static FailureOr<VectorType> get1DVectorType(Operation *op, Value v) {
+  auto vType = dyn_cast<VectorType>(v.getType());
+  if (!vType || vType.getRank() != 1 || vType.isScalable()) {
+    op->emitOpError("only 1-D fixed-length vectors are supported by the Kokkos emitter");
+    return failure();
+  }
+  return vType;
+}
+
+// Emit a lane index given as an OpFoldResult (vector.extract/insert position)
+static LogicalResult emitLaneIndex(KokkosCppEmitter &emitter, OpFoldResult ofr) {
+  if (auto attr = dyn_cast<Attribute>(ofr)) {
+    emitter << cast<IntegerAttr>(attr).getInt();
+    return success();
+  }
+  return emitter.emitValue(cast<Value>(ofr));
+}
+
+// Declare result as a vector built from N given elements, emitted by emitElem(i).
+// Used for vector.from_elements and non-splat vector constants.
+static LogicalResult printFromElements(KokkosCppEmitter &emitter, Location loc, Value result,
+                                       llvm::function_ref<LogicalResult(int64_t)> emitElem) {
+  auto vType = cast<VectorType>(result.getType());
+  int64_t n = vType.getNumElements();
+  std::string typeName = emitter.getVectorTypeName(vType);
+  if (typeName.empty())
+    return emitter.emitVectorType(loc, vType);
+  bool mask = isMaskType(vType);
+  auto emitElems = [&]() -> LogicalResult {
+    for (int64_t i = 0; i < n; i++) {
+      if (i)
+        emitter << ", ";
+      if (failed(emitElem(i)))
+        return failure();
+    }
+    return success();
+  };
+  if (!isEkat(emitter)) {
+    if (!mask) {
+      // Load from an array
+      std::string name = emitter.getOrCreateName(result).str();
+      std::string elems = name + "_elems";
+      emitter << "const " << getScalarTypeName(vType.getElementType()) << " " << elems << "[] = {";
+      if (failed(emitElems()))
+        return failure();
+      emitter << "};\n";
+      emitter << typeName << " " << name << "(" << elems << ", " << kSimdFlag << ")";
+      return success();
+    }
+    return printLanewise(
+        emitter, loc, result,
+        [&](StringRef lane) -> LogicalResult {
+          emitter << "elems[" << lane << "]";
+          return success();
+        },
+        [&]() -> LogicalResult {
+          emitter << "const bool elems[] = {";
+          if (failed(emitElems()))
+            return failure();
+          emitter << "}; ";
+          return success();
+        });
+  }
+  // EKAT: set each lane
+  if (failed(emitter.emitVariableDeclaration(loc, result, true)))
+    return failure();
+  StringRef name = emitter.getOrCreateName(result);
+  for (int64_t i = 0; i < n; i++) {
+    if (i)
+      emitter << ";\n";
+    if (mask)
+      emitter << name << ".set(" << i << ", ";
+    else
+      emitter << name << "[" << i << "] = ";
+    if (failed(emitElem(i)))
+      return failure();
+    if (mask)
+      emitter << ")";
+  }
+  return success();
+}
+
+// Declare a variable for a non-splat vector constant.
+static LogicalResult printVectorConstantDecl(KokkosCppEmitter &emitter, arith::ConstantOp op) {
+  auto dense = cast<DenseElementsAttr>(op.getValue());
+  SmallVector<Attribute> elems(dense.getValues<Attribute>());
+  return printFromElements(emitter, op.getLoc(), op.getResult(), [&](int64_t i) {
+    return emitter.emitAttribute(op.getLoc(), elems[i]);
+  });
+}
+
+static LogicalResult printOperation(KokkosCppEmitter &emitter, vector::BroadcastOp op) {
+  Type srcType = op.getSourceType();
+  if (failed(get1DVectorType(op, op.getResult())))
+    return failure();
+  if (auto srcVec = dyn_cast<VectorType>(srcType)) {
+    if (srcVec == op.getResultVectorType()) {
+      // Same type: just a copy
+      if (failed(emitter.emitAssignPrefix(*op)))
+        return failure();
+      return emitter.emitValue(op.getSource());
+    }
+    if (srcVec.getNumElements() != 1)
+      return op.emitOpError("unsupported vector broadcast");
+  }
+  // Broadcast a scalar (or the single element of a vector) to every lane
+  if (failed(emitter.emitAssignPrefix(*op)))
+    return failure();
+  if (failed(emitter.emitType(op.getLoc(), op.getResultVectorType())))
+    return failure();
+  emitter << "(";
+  if (failed(emitLane(emitter, op.getSource(), "0")))
+    return failure();
+  emitter << ")";
+  return success();
+}
+
+static LogicalResult printOperation(KokkosCppEmitter &emitter, vector::ExtractOp op) {
+  if (failed(get1DVectorType(op, op.getSource())))
+    return failure();
+  auto position = op.getMixedPosition();
+  if (position.size() != 1 || isa<VectorType>(op.getResult().getType()))
+    return op.emitOpError("only extraction of a single element from a 1-D vector is supported");
+  if (failed(emitter.emitAssignPrefix(*op)))
+    return failure();
+  if (failed(emitter.emitValue(op.getSource())))
+    return failure();
+  emitter << "[";
+  if (failed(emitLaneIndex(emitter, position[0])))
+    return failure();
+  emitter << "]";
+  return success();
+}
+
+static LogicalResult printOperation(KokkosCppEmitter &emitter, vector::InsertOp op) {
+  auto vType = get1DVectorType(op, op.getDest());
+  if (failed(vType))
+    return failure();
+  auto position = op.getMixedPosition();
+  if (position.size() != 1 || isa<VectorType>(op.getValueToStore().getType()))
+    return op.emitOpError("only insertion of a single element into a 1-D vector is supported");
+  if (isEkat(emitter)) {
+    // Copy, then set the lane
+    if (failed(emitter.emitAssignPrefix(*op)))
+      return failure();
+    if (failed(emitter.emitValue(op.getDest())))
+      return failure();
+    emitter << ";\n";
+    StringRef name = emitter.getOrCreateName(op.getResult());
+    bool mask = isMaskType(*vType);
+    emitter << name << (mask ? ".set(" : "[");
+    if (failed(emitLaneIndex(emitter, position[0])))
+      return failure();
+    emitter << (mask ? ", " : "] = ");
+    if (failed(emitter.emitValue(op.getValueToStore())))
+      return failure();
+    if (mask)
+      emitter << ")";
+    return success();
+  }
+  // Kokkos SIMD lanes are read-only, so construct a new value
+  return printLanewise(emitter, op.getLoc(), op.getResult(), [&](StringRef lane) -> LogicalResult {
+    emitter << lane << " == std::size_t(";
+    if (failed(emitLaneIndex(emitter, position[0])))
+      return failure();
+    emitter << ") ? ";
+    if (failed(emitter.emitValue(op.getValueToStore())))
+      return failure();
+    emitter << " : ";
+    return emitLane(emitter, op.getDest(), lane);
+  });
+}
+
+static LogicalResult printOperation(KokkosCppEmitter &emitter, vector::FromElementsOp op) {
+  if (failed(get1DVectorType(op, op.getResult())))
+    return failure();
+  return printFromElements(emitter, op.getLoc(), op.getResult(), [&](int64_t i) {
+    return emitter.emitValue(op.getElements()[i]);
+  });
+}
+
+static LogicalResult printOperation(KokkosCppEmitter &emitter, vector::ToElementsOp op) {
+  if (failed(get1DVectorType(op, op.getSource())))
+    return failure();
+  bool first = true;
+  for (auto [i, result] : llvm::enumerate(op.getResults())) {
+    if (result.use_empty())
+      continue;
+    if (!first)
+      emitter << ";\n";
+    first = false;
+    if (failed(emitter.emitVariableDeclaration(op.getLoc(), result, false)))
+      return failure();
+    emitter << " = ";
+    if (failed(emitter.emitValue(op.getSource())))
+      return failure();
+    emitter << "[" << i << "]";
+  }
+  return success();
+}
+
+static LogicalResult printOperation(KokkosCppEmitter &emitter, vector::ReductionOp op) {
+  auto vType = get1DVectorType(op, op.getVector());
+  if (failed(vType))
+    return failure();
+  bool ekat = isEkat(emitter);
+  bool mask = isMaskType(*vType);
+  Value vec = op.getVector();
+  Value acc = op.getAcc();
+  std::string elem = getScalarTypeName(vType->getElementType());
+  using K = vector::CombiningKind;
+  K kind = op.getKind();
+
+  // Reductions that the SIMD library provides. fmt computes the reduction of $v,
+  // and accFmt combines that ($r) with the accumulator $a.
+  auto printLibraryReduction = [&](StringRef fmt, StringRef accFmt) -> LogicalResult {
+    if (failed(emitter.emitAssignPrefix(*op)))
+      return failure();
+    auto emitReduce = [&]() {
+      return emitWithPlaceholders(emitter, fmt, [&](char) { return emitter.emitValue(vec); });
+    };
+    if (!acc)
+      return emitReduce();
+    return emitWithPlaceholders(emitter, accFmt, [&](char c) -> LogicalResult {
+      if (c == 'a')
+        return emitter.emitValue(acc);
+      return emitReduce();
+    });
+  };
+  // Lane-by-lane fold. Init is the accumulator if given, otherwise the given
+  // identity (or lane 0, if identity is empty; this is only for idempotent operations).
+  auto fold = [&](StringRef identity, StringRef combine) -> LogicalResult {
+    return printFold(emitter, op, vec, [&]() -> LogicalResult {
+      if (acc)
+        return emitter.emitValue(acc);
+      if (identity.empty())
+        return emitLane(emitter, vec, "0");
+      emitter << identity;
+      return success();
+    }, combine);
+  };
+  std::string zero = mask ? "false" : elem + "(0)";
+  std::string one = elem + "(1)";
+
+  if (mask) {
+    switch (kind) {
+    case K::AND:
+    case K::MINUI:
+    case K::MUL:
+      if (ekat)
+        return printLibraryReduction("$v.all()", "$a && $r");
+      return printLibraryReduction("Kokkos::Experimental::all_of($v)", "$a && $r");
+    case K::OR:
+    case K::MAXUI:
+      if (ekat)
+        return printLibraryReduction("$v.any()", "$a || $r");
+      return printLibraryReduction("Kokkos::Experimental::any_of($v)", "$a || $r");
+    case K::XOR:
+    case K::ADD:
+      return fold("false", "$a != $v");
+    default:
+      return op.emitOpError("unsupported reduction of a mask");
+    }
+  }
+  switch (kind) {
+  case K::ADD:
+    if (ekat)
+      return printLibraryReduction("ekat::reduce_sum($v)", "$a + $r");
+    return printLibraryReduction("Kokkos::Experimental::reduce($v)", "$a + $r");
+  case K::MUL:
+    if (ekat)
+      return fold(one, "$a * $v");
+    return printLibraryReduction("Kokkos::Experimental::reduce($v, std::multiplies<>())", "$a * $r");
+  case K::AND:
+    if (ekat)
+      return fold("", "$a & $v");
+    return printLibraryReduction("Kokkos::Experimental::reduce($v, std::bit_and<>())", "$a & $r");
+  case K::OR:
+    if (ekat)
+      return fold(zero, "$a | $v");
+    return printLibraryReduction("Kokkos::Experimental::reduce($v, std::bit_or<>())", "$a | $r");
+  case K::XOR:
+    if (ekat)
+      return fold(zero, "$a ^ $v");
+    return printLibraryReduction("Kokkos::Experimental::reduce($v, std::bit_xor<>())", "$a ^ $r");
+  case K::MINSI:
+  case K::MINNUMF:
+    if (ekat)
+      return printLibraryReduction("ekat::min($v)", "Kokkos::min($a, $r)");
+    return printLibraryReduction("Kokkos::Experimental::reduce_min($v)", "Kokkos::min($a, $r)");
+  case K::MAXSI:
+  case K::MAXNUMF:
+    if (ekat)
+      return printLibraryReduction("ekat::max($v)", "Kokkos::max($a, $r)");
+    return printLibraryReduction("Kokkos::Experimental::reduce_max($v)", "Kokkos::max($a, $r)");
+  case K::MINUI: {
+    std::string u = getUnsignedTypeName(vType->getElementType());
+    return fold("", u + "($v) < " + u + "($a) ? $v : $a");
+  }
+  case K::MAXUI: {
+    std::string u = getUnsignedTypeName(vType->getElementType());
+    return fold("", u + "($v) > " + u + "($a) ? $v : $a");
+  }
+  // minimumf/maximumf propagate NaN
+  case K::MINIMUMF:
+    return fold("", "(Kokkos::isnan($a) || $a < $v) ? $a : $v");
+  case K::MAXIMUMF:
+    return fold("", "(Kokkos::isnan($a) || $a > $v) ? $a : $v");
+  }
+  return op.emitOpError("unsupported reduction kind");
+}
+
+static LogicalResult printOperation(KokkosCppEmitter &emitter, vector::ShuffleOp op) {
+  if (failed(get1DVectorType(op, op.getV1())) || failed(get1DVectorType(op, op.getResult())))
+    return failure();
+  int64_t n1 = op.getV1VectorType().getNumElements();
+  // Poison lanes (index -1) can take any value
+  SmallVector<int64_t> indices;
+  bool onlyV1 = true;
+  for (int64_t idx : op.getMask()) {
+    indices.push_back(idx < 0 ? 0 : idx);
+    if (idx >= n1)
+      onlyV1 = false;
+  }
+  if (isEkat(emitter)) {
+    // Set each lane
+    if (failed(emitter.emitVariableDeclaration(op.getLoc(), op.getResult(), true)))
+      return failure();
+    StringRef name = emitter.getOrCreateName(op.getResult());
+    bool mask = isMaskType(op.getResultVectorType());
+    for (auto [i, idx] : llvm::enumerate(indices)) {
+      if (i)
+        emitter << ";\n";
+      if (mask)
+        emitter << name << ".set(" << i << ", ";
+      else
+        emitter << name << "[" << i << "] = ";
+      Value src = idx < n1 ? op.getV1() : op.getV2();
+      if (failed(emitLane(emitter, src, std::to_string(idx < n1 ? idx : idx - n1))))
+        return failure();
+      if (mask)
+        emitter << ")";
+    }
+    return success();
+  }
+  // Kokkos SIMD: look up the source lane in a constant array of the indices
+  return printLanewise(
+      emitter, op.getLoc(), op.getResult(),
+      [&](StringRef lane) -> LogicalResult {
+        std::string idx = "idx[" + lane.str() + "]";
+        if (onlyV1)
+          return emitLane(emitter, op.getV1(), idx);
+        emitter << idx << " < " << n1 << " ? ";
+        if (failed(emitLane(emitter, op.getV1(), idx)))
+          return failure();
+        emitter << " : ";
+        return emitLane(emitter, op.getV2(), idx + " - " + std::to_string(n1));
+      },
+      [&]() -> LogicalResult {
+        emitter << "constexpr int idx[] = {";
+        llvm::interleaveComma(indices, emitter.ostream());
+        emitter << "}; ";
+        return success();
+      });
+}
+
+static LogicalResult printOperation(KokkosCppEmitter &emitter, vector::FMAOp op) {
+  if (failed(get1DVectorType(op, op.getResult())))
+    return failure();
+  if (isEkat(emitter))
+    return printLanewiseFormat(emitter, op, "Kokkos::fma($0, $1, $2)");
+  return printCall(emitter, op, "Kokkos::fma");
+}
+
+static LogicalResult printOperation(KokkosCppEmitter &emitter, vector::StepOp op) {
+  if (failed(get1DVectorType(op, op.getResult())))
+    return failure();
+  if (isEkat(emitter)) {
+    // ekat::range<Pack>(start): lane i is start + i
+    if (failed(emitter.emitAssignPrefix(*op)))
+      return failure();
+    emitter << "ekat::range<";
+    if (failed(emitter.emitType(op.getLoc(), op.getType())))
+      return failure();
+    emitter << ">(0)";
+    return success();
+  }
+  return printLanewiseFormat(emitter, op, "$T($L)");
+}
+
+static LogicalResult printOperation(KokkosCppEmitter &emitter, vector::CreateMaskOp op) {
+  if (failed(get1DVectorType(op, op.getResult())))
+    return failure();
+  return printLanewiseFormat(emitter, op, "int64_t($L) < int64_t($0)");
+}
+
+static LogicalResult printOperation(KokkosCppEmitter &emitter, vector::ConstantMaskOp op) {
+  auto vType = get1DVectorType(op, op.getResult());
+  if (failed(vType))
+    return failure();
+  int64_t k = op.getMaskDimSizes()[0];
+  if (k == 0 || k == vType->getNumElements()) {
+    // All false or all true
+    if (failed(emitter.emitAssignPrefix(*op)))
+      return failure();
+    if (failed(emitter.emitType(op.getLoc(), *vType)))
+      return failure();
+    emitter << "(" << (k ? "true" : "false") << ")";
+    return success();
+  }
+  return printLanewiseFormat(emitter, op, ("$L < " + std::to_string(k)).c_str());
+}
+
+// Emit view(indices...), where the last index is offset by lastOffset (if given).
+// Vector memory ops access consecutive elements in the last dimension.
+static LogicalResult emitViewElement(KokkosCppEmitter &emitter, Operation *op, Value base,
+                                     ValueRange indices,
+                                     llvm::function_ref<LogicalResult()> lastOffset = nullptr) {
+  if (failed(emitter.emitMemrefAccessName(op, base)))
+    return failure();
+  emitter << "(";
+  for (auto [i, idx] : llvm::enumerate(indices)) {
+    if (i)
+      emitter << ", ";
+    bool offsetLast = lastOffset && i == indices.size() - 1;
+    // Index 0 + offset: just the offset
+    if (offsetLast && getConstantIntValue(idx) == 0) {
+      if (failed(lastOffset()))
+        return failure();
+      continue;
+    }
+    if (failed(emitter.emitValue(idx)))
+      return failure();
+    if (offsetLast) {
+      emitter << " + ";
+      if (failed(lastOffset()))
+        return failure();
+    }
+  }
+  emitter << ")";
+  return success();
+}
+
+// Check that a memref accessed by a vector op is supported. Sets wholeElement if the memref's
+// elements have the same type as the accessed vector.
+static LogicalResult checkVectorAccessBase(Operation *op, Value base, VectorType vType,
+                                           bool &wholeElement) {
+  auto mrType = dyn_cast<MemRefType>(base.getType());
+  if (!mrType)
+    return op->emitOpError("Kokkos emitter only supports vector memory ops on memrefs");
+  if (mrType.getRank() == 0)
+    return op->emitOpError("vector memory op on a rank-0 memref is not supported");
+  wholeElement = isa<VectorType>(mrType.getElementType());
+  if (wholeElement && mrType.getElementType() != vType)
+    return op->emitOpError("vector memory op on a memref of a different vector type is not supported");
+  return success();
+}
+
+// Can a vector of this type be loaded/stored with the Kokkos SIMD copy_from/copy_to?
+static bool useKokkosCopy(KokkosCppEmitter &emitter, VectorType vType) {
+  return !isEkat(emitter) && !isMaskType(vType);
+}
+
+static LogicalResult printOperation(KokkosCppEmitter &emitter, vector::LoadOp op) {
+  auto vType = get1DVectorType(op, op.getResult());
+  if (failed(vType))
+    return failure();
+  bool wholeElement;
+  if (failed(checkVectorAccessBase(op, op.getBase(), *vType, wholeElement)))
+    return failure();
+  if (wholeElement || useKokkosCopy(emitter, *vType)) {
+    if (failed(emitter.emitAssignPrefix(*op)))
+      return failure();
+    if (wholeElement)
+      return emitViewElement(emitter, op, op.getBase(), op.getIndices());
+    // V(pointer, flag) loads consecutive elements
+    if (failed(emitter.emitType(op.getLoc(), *vType)))
+      return failure();
+    emitter << "(&";
+    if (failed(emitViewElement(emitter, op, op.getBase(), op.getIndices())))
+      return failure();
+    emitter << ", " << kSimdFlag << ")";
+    return success();
+  }
+  return printLanewise(emitter, op.getLoc(), op.getResult(), [&](StringRef lane) {
+    return emitViewElement(emitter, op, op.getBase(), op.getIndices(), [&]() -> LogicalResult {
+      emitter << lane;
+      return success();
+    });
+  });
+}
+
+static LogicalResult printOperation(KokkosCppEmitter &emitter, vector::StoreOp op) {
+  auto vType = get1DVectorType(op, op.getValueToStore());
+  if (failed(vType))
+    return failure();
+  bool wholeElement;
+  if (failed(checkVectorAccessBase(op, op.getBase(), *vType, wholeElement)))
+    return failure();
+  Value value = op.getValueToStore();
+  if (wholeElement) {
+    if (failed(emitViewElement(emitter, op, op.getBase(), op.getIndices())))
+      return failure();
+    emitter << " = ";
+    return emitter.emitValue(value);
+  }
+  if (useKokkosCopy(emitter, *vType)) {
+    if (failed(emitter.emitValue(value)))
+      return failure();
+    emitter << ".copy_to(&";
+    if (failed(emitViewElement(emitter, op, op.getBase(), op.getIndices())))
+      return failure();
+    emitter << ", " << kSimdFlag << ")";
+    return success();
+  }
+  emitter << "for (int lane = 0; lane < " << vType->getNumElements() << "; lane++) ";
+  if (failed(emitViewElement(emitter, op, op.getBase(), op.getIndices(), [&]() -> LogicalResult {
+        emitter << "lane";
+        return success();
+      })))
+    return failure();
+  emitter << " = ";
+  return emitLane(emitter, value, "lane");
+}
+
+// "mask[lane] ? " (nothing if the mask is all true)
+static LogicalResult emitLaneCondition(KokkosCppEmitter &emitter, Value mask, StringRef lane,
+                                       StringRef prefix, StringRef suffix) {
+  if (isAllTrueConstant(mask))
+    return success();
+  emitter << prefix;
+  if (failed(emitLane(emitter, mask, lane)))
+    return failure();
+  emitter << suffix;
+  return success();
+}
+
+static LogicalResult printOperation(KokkosCppEmitter &emitter, vector::MaskedLoadOp op) {
+  auto vType = get1DVectorType(op, op.getResult());
+  if (failed(vType))
+    return failure();
+  bool wholeElement;
+  if (failed(checkVectorAccessBase(op, op.getBase(), *vType, wholeElement)))
+    return failure();
+  if (wholeElement)
+    return op.emitOpError("masked load from a memref of vectors is not supported");
+  // Masked-off lanes must not be read, and take their value from passthru.
+  // (Kokkos SIMD's where(mask, v).copy_from() isn't used, since with some
+  // architectures it sets masked-off lanes to zero.)
+  return printLanewise(emitter, op.getLoc(), op.getResult(), [&](StringRef lane) -> LogicalResult {
+    bool masked = !isAllTrueConstant(op.getMask());
+    if (failed(emitLaneCondition(emitter, op.getMask(), lane, "", " ? ")))
+      return failure();
+    if (failed(emitViewElement(emitter, op, op.getBase(), op.getIndices(), [&]() -> LogicalResult {
+          emitter << lane;
+          return success();
+        })))
+      return failure();
+    if (masked) {
+      emitter << " : ";
+      return emitLane(emitter, op.getPassThru(), lane);
+    }
+    return success();
+  });
+}
+
+static LogicalResult printOperation(KokkosCppEmitter &emitter, vector::MaskedStoreOp op) {
+  auto vType = get1DVectorType(op, op.getValueToStore());
+  if (failed(vType))
+    return failure();
+  bool wholeElement;
+  if (failed(checkVectorAccessBase(op, op.getBase(), *vType, wholeElement)))
+    return failure();
+  if (wholeElement)
+    return op.emitOpError("masked store to a memref of vectors is not supported");
+  Value value = op.getValueToStore();
+  if (useKokkosCopy(emitter, *vType)) {
+    // where(mask, v).copy_to(pointer, flag) stores only the lanes where mask is true
+    emitter << "Kokkos::Experimental::where(";
+    if (failed(emitMaskFor(emitter, op.getMask(), getScalarTypeName(vType->getElementType()))))
+      return failure();
+    emitter << ", ";
+    if (failed(emitter.emitValue(value)))
+      return failure();
+    emitter << ").copy_to(&";
+    if (failed(emitViewElement(emitter, op, op.getBase(), op.getIndices())))
+      return failure();
+    emitter << ", " << kSimdFlag << ")";
+    return success();
+  }
+  emitter << "for (int lane = 0; lane < " << vType->getNumElements() << "; lane++) ";
+  if (failed(emitLaneCondition(emitter, op.getMask(), "lane", "if (", ") ")))
+    return failure();
+  if (failed(emitViewElement(emitter, op, op.getBase(), op.getIndices(), [&]() -> LogicalResult {
+        emitter << "lane";
+        return success();
+      })))
+    return failure();
+  emitter << " = ";
+  return emitLane(emitter, value, "lane");
+}
+
+static LogicalResult printOperation(KokkosCppEmitter &emitter, vector::GatherOp op) {
+  auto vType = get1DVectorType(op, op.getResult());
+  if (failed(vType))
+    return failure();
+  bool wholeElement;
+  if (failed(checkVectorAccessBase(op, op.getBase(), *vType, wholeElement)))
+    return failure();
+  if (wholeElement)
+    return op.emitOpError("gather from a memref of vectors is not supported");
+  return printLanewise(emitter, op.getLoc(), op.getResult(), [&](StringRef lane) -> LogicalResult {
+    bool masked = !isAllTrueConstant(op.getMask());
+    if (failed(emitLaneCondition(emitter, op.getMask(), lane, "", " ? ")))
+      return failure();
+    if (failed(emitViewElement(emitter, op, op.getBase(), op.getOffsets(), [&]() {
+          return emitLane(emitter, op.getIndices(), lane);
+        })))
+      return failure();
+    if (masked) {
+      emitter << " : ";
+      return emitLane(emitter, op.getPassThru(), lane);
+    }
+    return success();
+  });
+}
+
+static LogicalResult printOperation(KokkosCppEmitter &emitter, vector::ScatterOp op) {
+  auto vType = get1DVectorType(op, op.getValueToStore());
+  if (failed(vType))
+    return failure();
+  bool wholeElement;
+  if (failed(checkVectorAccessBase(op, op.getBase(), *vType, wholeElement)))
+    return failure();
+  if (wholeElement)
+    return op.emitOpError("scatter to a memref of vectors is not supported");
+  emitter << "for (int lane = 0; lane < " << vType->getNumElements() << "; lane++) ";
+  if (failed(emitLaneCondition(emitter, op.getMask(), "lane", "if (", ") ")))
+    return failure();
+  if (failed(emitViewElement(emitter, op, op.getBase(), op.getOffsets(), [&]() {
+        return emitLane(emitter, op.getIndices(), "lane");
+      })))
+    return failure();
+  emitter << " = ";
+  return emitLane(emitter, op.getValueToStore(), "lane");
+}
+
+//===----------------------------------------------------------------------===//
+// Raw pointer support
+//
+// Enzyme accumulates gradients of vector values atomically using llvm.atomicrmw on
+// an address computed from a memref's aligned pointer:
+//   %i = memref.extract_aligned_pointer_as_index %m
+//   %p = llvm.inttoptr (arith.index_cast %i to i64)
+//   %q = llvm.getelementptr %p[%offset] : vector<4xf64> (or f64)
+//   llvm.atomicrmw fadd %q, %val : vector<4xf64>
+// Pointers (!llvm.ptr) are emitted as void*.
+//===----------------------------------------------------------------------===//
+
+static LogicalResult printOperation(KokkosCppEmitter &emitter,
+                                    memref::ExtractAlignedPointerAsIndexOp op) {
+  Value source = op.getSource();
+  if (failed(emitter.emitAssignPrefix(*op)))
+    return failure();
+  emitter << "reinterpret_cast<size_t>(";
+  if (failed(emitter.emitValue(source)))
+    return failure();
+  if (kokkos::getMemSpace(source, emitter.emittingTeamLevel()) == kokkos::MemorySpace::DualView) {
+    // Use the device view's pointer if the pointer is used to access memory on device.
+    bool deviceAccess = false;
+    for (Operation *access : kokkos::getAlignedPointerAccesses(op)) {
+      if (kokkos::getOpExecutionSpace(access) == kokkos::ExecutionSpace::Device)
+        deviceAccess = true;
+    }
+    emitter << (deviceAccess ? "_d" : "_h");
+  }
+  emitter << ".data())";
+  return success();
+}
+
+static LogicalResult printOperation(KokkosCppEmitter &emitter, LLVM::IntToPtrOp op) {
+  if (failed(emitter.emitAssignPrefix(*op)))
+    return failure();
+  emitter << "reinterpret_cast<void*>(static_cast<uintptr_t>(";
+  if (failed(emitter.emitValue(op.getArg())))
+    return failure();
+  emitter << "))";
+  return success();
+}
+
+static LogicalResult printOperation(KokkosCppEmitter &emitter, LLVM::PtrToIntOp op) {
+  if (failed(emitter.emitAssignPrefix(*op)))
+    return failure();
+  emitter << "reinterpret_cast<uintptr_t>(";
+  if (failed(emitter.emitValue(op.getArg())))
+    return failure();
+  emitter << ")";
+  return success();
+}
+
+// Emit "reinterpret_cast<T*>(ptr)" where T is the scalar type of elemType
+// (elemType can be a scalar or vector type).
+static LogicalResult emitTypedPointer(KokkosCppEmitter &emitter, Location loc, Value ptr,
+                                      Type elemType) {
+  std::string scalar = getScalarTypeName(getElementTypeOrSelf(elemType));
+  if (scalar.empty())
+    return emitError(loc, "unsupported pointer element type ") << elemType;
+  emitter << "reinterpret_cast<" << scalar << "*>(";
+  if (failed(emitter.emitValue(ptr)))
+    return failure();
+  emitter << ")";
+  return success();
+}
+
+static LogicalResult printOperation(KokkosCppEmitter &emitter, LLVM::GEPOp op) {
+  // Only the simple form "base + index" (in units of the element type) is supported.
+  auto rawIndices = op.getRawConstantIndices();
+  if (rawIndices.size() != 1)
+    return op.emitOpError("only getelementptr with a single index is supported by the Kokkos emitter");
+  Type elemType = op.getElemType();
+  int64_t width = 1;
+  if (auto vType = dyn_cast<VectorType>(elemType)) {
+    if (vType.getRank() != 1 || vType.isScalable())
+      return op.emitOpError("unsupported getelementptr element type");
+    width = vType.getNumElements();
+  } else if (getScalarTypeName(elemType).empty()) {
+    return op.emitOpError("unsupported getelementptr element type");
+  }
+  if (failed(emitter.emitAssignPrefix(*op)))
+    return failure();
+  emitter << "reinterpret_cast<void*>(";
+  if (failed(emitTypedPointer(emitter, op.getLoc(), op.getBase(), elemType)))
+    return failure();
+  emitter << " + ";
+  if (rawIndices[0] == LLVM::GEPOp::kDynamicIndex) {
+    emitter << "(";
+    if (failed(emitter.emitValue(op.getDynamicIndices()[0])))
+      return failure();
+    emitter << ")";
+  } else {
+    emitter << rawIndices[0];
+  }
+  if (width != 1)
+    emitter << " * " << width;
+  emitter << ")";
+  return success();
+}
+
+static LogicalResult printOperation(KokkosCppEmitter &emitter, LLVM::AtomicRMWOp op) {
+  Value val = op.getVal();
+  bool isVector = isa<VectorType>(val.getType());
+  bool keepResult = !op.getResult().use_empty();
+  StringRef fn;
+  switch (op.getBinOp()) {
+  case LLVM::AtomicBinOp::fadd:
+  case LLVM::AtomicBinOp::add:
+    fn = "add";
+    break;
+  case LLVM::AtomicBinOp::fsub:
+  case LLVM::AtomicBinOp::sub:
+    if (!isVector) {
+      fn = "sub";
+      break;
+    }
+    [[fallthrough]];
+  default:
+    return op.emitOpError("unsupported llvm.atomicrmw operation for the Kokkos emitter");
+  }
+  // Kokkos::atomic_<fn>(&ptr[lane], val[lane])
+  auto emitAtomic = [&](StringRef lane) -> LogicalResult {
+    emitter << "Kokkos::atomic_" << (keepResult ? "fetch_" : "") << fn << "(";
+    if (failed(emitTypedPointer(emitter, op.getLoc(), op.getPtr(), val.getType())))
+      return failure();
+    if (!lane.empty())
+      emitter << " + " << lane;
+    emitter << ", ";
+    if (failed(emitLane(emitter, val, lane)))
+      return failure();
+    emitter << ")";
+    return success();
+  };
+  if (!isVector) {
+    if (keepResult && failed(emitter.emitAssignPrefix(*op)))
+      return failure();
+    return emitAtomic("");
+  }
+  // Vectors: each lane is updated atomically
+  if (keepResult)
+    return printLanewise(emitter, op.getLoc(), op.getResult(), emitAtomic);
+  emitter << "for (int lane = 0; lane < " << cast<VectorType>(val.getType()).getNumElements()
+          << "; lane++) ";
+  return emitAtomic("lane");
+}
+
 LogicalResult KokkosCppEmitter::emitOperation(Operation &op, bool trailingSemicolon) {
   // Some ops need to be processed by the emitter, but don't print anything to the C++ code.
   // Avoid printing the semicolon in this case.
@@ -4257,9 +5926,18 @@ LogicalResult KokkosCppEmitter::emitOperation(Operation &op, bool trailingSemico
   if(isa<arith::ConstantOp, memref::CastOp, memref::GetGlobalOp, kokkos::YieldOp>(&op)) {
     skipPrint = true;
   }
+  // Non-splat vector constants are declared as variables
+  if (auto constantOp = dyn_cast<arith::ConstantOp>(&op); constantOp && isNonSplatVectorConstant(constantOp))
+    skipPrint = false;
   // Uncomment to print the op type before each line of C++
   //*this << "// " << op.getName() << '\n';
-  LogicalResult status =
+  LogicalResult status = success();
+  // Arith and math ops on vectors are handled separately from the scalar versions.
+  if (!isa<arith::ConstantOp>(op) && isa_and_nonnull<arith::ArithDialect, math::MathDialect>(op.getDialect()) &&
+      hasVectorOperandOrResult(op))
+    status = printVectorArithOrMath(*this, op);
+  else
+    status =
       llvm::TypeSwitch<Operation *, LogicalResult>(&op)
           // Builtin ops.
           .Case<ModuleOp>(
@@ -4326,19 +6004,28 @@ LogicalResult KokkosCppEmitter::emitOperation(Operation &op, bool trailingSemico
                 memref::AllocaOp, memref::StoreOp, memref::LoadOp, memref::AtomicRMWOp,
                 memref::CopyOp, memref::SubViewOp, memref::ReshapeOp,
                 memref::CastOp, memref::DeallocOp, memref::DimOp,
-                memref::ReinterpretCastOp, memref::ExtractStridedMetadataOp>(
+                memref::ReinterpretCastOp, memref::ExtractStridedMetadataOp,
+                memref::ExtractAlignedPointerAsIndexOp>(
               [&](auto op) { return printOperation(*this, op); })
           // EmitC ops.
           .Case<emitc::CallOp, emitc::CallOpaqueOp>(
               [&](auto op) { return printOperation(*this, op); })
           // LLVM ops.
-          .Case<LLVM::ZeroOp, LLVM::ExtractValueOp, LLVM::InsertValueOp, LLVM::UndefOp>(
+          .Case<LLVM::ZeroOp, LLVM::ExtractValueOp, LLVM::InsertValueOp, LLVM::UndefOp,
+                LLVM::IntToPtrOp, LLVM::PtrToIntOp, LLVM::GEPOp, LLVM::AtomicRMWOp>(
               [&](auto op) { return printOperation(*this, op); })
           // Vector ops.
-          .Case<vector::PrintOp>(
+          .Case<vector::PrintOp, vector::BroadcastOp, vector::ExtractOp, vector::InsertOp,
+                vector::FromElementsOp, vector::ToElementsOp, vector::ReductionOp,
+                vector::ShuffleOp, vector::FMAOp, vector::StepOp, vector::CreateMaskOp,
+                vector::ConstantMaskOp, vector::LoadOp, vector::StoreOp, vector::MaskedLoadOp,
+                vector::MaskedStoreOp, vector::GatherOp, vector::ScatterOp>(
               [&](auto op) { return printOperation(*this, op); })
           // Other operations are unknown/unsupported.
-          .Default([&](Operation *) {
+          .Default([&](Operation *) -> LogicalResult {
+            // Scalar math functions without a dedicated printer
+            if (isa_and_nonnull<math::MathDialect>(op.getDialect()))
+              return printScalarMathFunction(*this, op);
             return op.emitOpError("Kokkos emitter doesn't know how to output op of this type");
           });
 
@@ -4615,8 +6302,62 @@ void KokkosCppEmitter::emitPythonBoilerplate()
   *py_os << "    else:\n";
   *py_os << "      # TODO: Do we want to allow direct references to toch managed GPU memory?\n";
   *py_os << "      return wrap_array_parameter(param.cpu().numpy(), dtype)\n";
+  *py_os << "  elif isinstance(param, (list, tuple)):\n";
+  *py_os << "    return wrap_array_parameter(numpy.asarray(param, dtype=dtype), dtype)\n";
   *py_os << "  else:\n";
   *py_os << "    return param\n";
+  *py_os << "\n";
+  // A memref of vectors (e.g. memref<?xvector<4xf64>>) is represented in Python as an array
+  // with an extra trailing dimension, whose extent is the vector width.
+  *py_os << "def wrap_simd_array_parameter(param, dtype, width, align):\n";
+  *py_os << "  if isinstance(param, ParameterWrapper):\n";
+  *py_os << "    return param\n";
+  *py_os << "  if str(type(param)) == \"<class 'torch.Tensor'>\":\n";
+  *py_os << "    param = param.cpu().numpy()\n";
+  *py_os << "  if not isinstance(param, numpy.ndarray):\n";
+  *py_os << "    param = numpy.asarray(param, dtype=dtype)\n";
+  *py_os << "  arr = numpy.require(param, dtype=dtype, requirements=['C'])\n";
+  *py_os << "  if arr.ndim < 1 or arr.shape[-1] != width:\n";
+  *py_os << "    raise ValueError(f'Expected an array whose last dimension is the SIMD width ({width}), but shape is {arr.shape}')\n";
+  *py_os << "  orig = None\n";
+  *py_os << "  if arr.ctypes.data % align != 0:\n";
+  *py_os << "    # SIMD types can require more alignment than numpy provides.\n";
+  *py_os << "    # Use an aligned copy, which is copied back after the call.\n";
+  *py_os << "    buf = numpy.empty(arr.nbytes + align, dtype=numpy.uint8)\n";
+  *py_os << "    offset = (-buf.ctypes.data) % align\n";
+  *py_os << "    aligned = buf[offset:offset + arr.nbytes].view(dtype).reshape(arr.shape)\n";
+  *py_os << "    aligned[...] = arr\n";
+  *py_os << "    orig = arr\n";
+  *py_os << "    arr = aligned\n";
+  *py_os << "  rank = arr.ndim - 1\n";
+  *py_os << "  ctype = numpy.ctypeslib.as_ctypes_type(dtype)\n";
+  *py_os << "  if rank == 0:\n";
+  *py_os << "    desc = rt.make_zero_d_memref_descriptor(ctype)()\n";
+  *py_os << "  else:\n";
+  *py_os << "    desc = rt.make_nd_memref_descriptor(rank, ctype)()\n";
+  *py_os << "    for i in range(rank):\n";
+  *py_os << "      desc.shape[i] = arr.shape[i]\n";
+  *py_os << "      desc.strides[i] = arr.strides[i] // (arr.itemsize * width)\n";
+  *py_os << "  desc.allocated = arr.ctypes.data\n";
+  *py_os << "  desc.aligned = arr.ctypes.data_as(ctypes.POINTER(ctype))\n";
+  *py_os << "  desc.offset = 0\n";
+  *py_os << "  ret = ParameterWrapper.build(ParameterWrapperType.STRIDED_MEMREF_TYPE, ctypes.pointer(desc), dtype, rank, base=(arr, desc))\n";
+  *py_os << "  ret.simd_copy_back = None if orig is None else (orig, arr)\n";
+  *py_os << "  return ret\n";
+  *py_os << "\n";
+  *py_os << "def finish_simd_array_parameter(param):\n";
+  *py_os << "  copy_back = getattr(param, 'simd_copy_back', None)\n";
+  *py_os << "  if copy_back is not None:\n";
+  *py_os << "    copy_back[0][...] = copy_back[1]\n";
+  *py_os << "\n";
+  // A vector (e.g. vector<4xf64>) is represented in Python as a 1-D array.
+  *py_os << "def wrap_simd_parameter(param, dtype, width):\n";
+  *py_os << "  if str(type(param)) == \"<class 'torch.Tensor'>\":\n";
+  *py_os << "    param = param.cpu().numpy()\n";
+  *py_os << "  arr = numpy.require(numpy.asarray(param, dtype=dtype).reshape(-1), dtype=dtype, requirements=['C'])\n";
+  *py_os << "  if arr.size != width:\n";
+  *py_os << "    raise ValueError(f'Expected {width} values for a SIMD vector, but got {arr.size}')\n";
+  *py_os << "  return arr\n";
   *py_os << "\n";
 
 }
@@ -4688,6 +6429,8 @@ LogicalResult KokkosCppEmitter::emitType(Location loc, Type type, bool forSparse
     *this << ", " << llvmArrayType.getNumElements() << ">";
     return success();
   }
+  if (auto vType = dyn_cast<VectorType>(type))
+    return emitVectorType(loc, vType);
   return emitError(loc, "cannot emit type ") << type << "\n";
 }
 
@@ -4945,7 +6688,7 @@ inline void pauseForDebugger()
 }
 
 //Version for when we are just emitting C++
-LogicalResult kokkos::translateToKokkosCpp(Operation *op, raw_ostream* os, raw_ostream* header_os, llvm::StringRef header_path) {
+LogicalResult kokkos::translateToKokkosCpp(Operation *op, raw_ostream* os, raw_ostream* header_os, llvm::StringRef header_path, kokkos::SimdBackend simdBackend) {
   //Uncomment to pause so you can attach debugger
   //pauseForDebugger();
   std::string cppDeclBuffer;
@@ -4953,8 +6696,11 @@ LogicalResult kokkos::translateToKokkosCpp(Operation *op, raw_ostream* os, raw_o
   llvm::raw_string_ostream cppDeclStream(cppDeclBuffer);
   llvm::raw_string_ostream cppStream(cppBuffer);
   KokkosCppEmitter emitter(cppDeclStream, cppStream, false);
+  emitter.setSimdBackend(simdBackend);
   emitter.selectDeclCppStream();
   emitter.emitCppBoilerplate();
+  if (emitter.analyzeVectorTypes(op))
+    emitter.emitSimdBoilerplate();
   emitter.selectMainCppStream();
   //Emit the actual module (global variables and functions)
   if(failed(emitter.emitOperation(*op, /*trailingSemicolon=*/false)))
@@ -4979,7 +6725,7 @@ LogicalResult kokkos::translateToKokkosCpp(Operation *op, raw_ostream* os, raw_o
 }
 
 //Version for when we are emitting both C++ and Python wrappers
-LogicalResult kokkos::translateToKokkosCpp(Operation *op, raw_ostream* os, raw_ostream* header_os, llvm::StringRef header_path, raw_ostream* py_os, bool isLastKernel) {
+LogicalResult kokkos::translateToKokkosCpp(Operation *op, raw_ostream* os, raw_ostream* header_os, llvm::StringRef header_path, raw_ostream* py_os, bool isLastKernel, kokkos::SimdBackend simdBackend) {
   //Uncomment to pause so you can attach debugger
   //pauseForDebugger();
   std::string cppDeclBuffer;
@@ -4988,8 +6734,11 @@ LogicalResult kokkos::translateToKokkosCpp(Operation *op, raw_ostream* os, raw_o
   llvm::raw_string_ostream cppStream(cppBuffer);
   KokkosCppEmitter emitter(cppDeclStream, cppStream, *py_os);
   //Emit the C++ boilerplate to decl stream
+  emitter.setSimdBackend(simdBackend);
   emitter.selectDeclCppStream();
   emitter.emitCppBoilerplate();
+  if (emitter.analyzeVectorTypes(op))
+    emitter.emitSimdBoilerplate();
   emitter.selectMainCppStream();
   //Emit the ctypes boilerplate to py_os first - function wrappers need to come after this.
   emitter.emitPythonBoilerplate();
@@ -5016,7 +6765,7 @@ LogicalResult kokkos::translateToKokkosCpp(Operation *op, raw_ostream* os, raw_o
   return success();
 }
 
-LogicalResult kokkos::translateToKokkosCppTeamLevel(Operation *op, raw_ostream* os, raw_ostream* header_os, llvm::StringRef header_path) {
+LogicalResult kokkos::translateToKokkosCppTeamLevel(Operation *op, raw_ostream* os, raw_ostream* header_os, llvm::StringRef header_path, kokkos::SimdBackend simdBackend) {
   //Uncomment to pause so you can attach debugger
   //pauseForDebugger();
   std::string cppDeclBuffer;
@@ -5024,9 +6773,12 @@ LogicalResult kokkos::translateToKokkosCppTeamLevel(Operation *op, raw_ostream* 
   llvm::raw_string_ostream cppDeclStream(cppDeclBuffer);
   llvm::raw_string_ostream cppStream(cppBuffer);
   KokkosCppEmitter emitter(cppDeclStream, cppStream, true);
+  emitter.setSimdBackend(simdBackend);
   emitter.selectDeclCppStream();
   // Do not need any boilerplate except this
   emitter << "#include <Kokkos_Core.hpp>\n";
+  if (emitter.analyzeVectorTypes(op))
+    emitter.emitSimdBoilerplate();
   emitter.selectMainCppStream();
   //Emit the actual module (global variables and functions)
   if(failed(emitter.emitOperation(*op, /*trailingSemicolon=*/false)))
