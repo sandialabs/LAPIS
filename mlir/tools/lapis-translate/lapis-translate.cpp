@@ -35,6 +35,7 @@
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "lapis/Dialect/Kokkos/IR/KokkosDialect.h"
+#include "lapis/Dialect/Kokkos/IR/LLVMMemRefElementTypes.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
@@ -151,6 +152,7 @@ int main(int argc, char **argv) {
                   memref::MemRefDialect,
                   scf::SCFDialect,
                   vector::VectorDialect>();
+  kokkos::registerLLVMMemRefElementTypes(registry);
   context.appendDialectRegistry(registry);
 
   FallbackAsmResourceMap fallbackResourceMap;
